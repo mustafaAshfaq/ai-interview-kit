@@ -43,6 +43,17 @@ interface InterviewConflict {
   draft: PrivateInterviewDraft
 }
 
+function applyDraft(interview: Interview, draft: PrivateInterviewDraft, revision: number): Interview {
+  return {
+    ...interview,
+    candidateName: draft.candidateName,
+    interviewerName: draft.interviewerName,
+    activeItemId: draft.activeItemId,
+    answers: draft.answers,
+    revision,
+  }
+}
+
 function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
   const [interview, setInterview] = useState<Interview | null>(null)
   const interviewRef = useRef<Interview | null>(null)
@@ -180,13 +191,8 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
         setStorageError('')
       } else {
         const remaining = readPrivateInterviewDraft(localStorage, ownerKey, interviewId)
-        if (remaining) {
-          draftTimestamp.current = remaining.updatedAt
-          setRecoveryDraft(remaining)
-        } else {
-          draftTimestamp.current = ''
-          setRecoveryDraft(null)
-        }
+        draftTimestamp.current = remaining?.updatedAt ?? ''
+        setRecoveryDraft(remaining)
       }
       return removed
     } catch (error) {
@@ -254,8 +260,7 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
         discardDraft(savedDraftTimestamp)
         setDirty(false)
       } else if (current) {
-        const latestDraft = persistDraft({ ...current, revision: next.revision + 1 })
-        if (latestDraft) setRecoveryDraft(latestDraft)
+        persistDraft({ ...current, revision: next.revision + 1 })
       }
       return true
     } catch (error) {
@@ -344,14 +349,7 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
       setSaveError('The server has newer edits. Compare both versions before choosing one.')
       return
     }
-    const recovered = {
-      ...interview,
-      candidateName: recoveryDraft.candidateName,
-      interviewerName: recoveryDraft.interviewerName,
-      activeItemId: recoveryDraft.activeItemId,
-      answers: recoveryDraft.answers,
-      revision: recoveryDraft.revision,
-    }
+    const recovered = applyDraft(interview, recoveryDraft, recoveryDraft.revision)
     changeCounter.current += 1
     interviewRef.current = recovered
     setInterview(recovered)
@@ -361,14 +359,7 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
 
   async function keepLocalDraft() {
     if (!conflict) return
-    const next = {
-      ...conflict.server,
-      candidateName: conflict.draft.candidateName,
-      interviewerName: conflict.draft.interviewerName,
-      activeItemId: conflict.draft.activeItemId,
-      answers: conflict.draft.answers,
-      revision: conflict.server.revision,
-    }
+    const next = applyDraft(conflict.server, conflict.draft, conflict.server.revision)
     const anchor = performance.now()
     setTimerAnchor(anchor)
     setTimerClock(anchor)
@@ -420,14 +411,7 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
     if (!interview || conflict) return
     let next = interview
     if (recoveryDraft && !dirty) {
-      next = {
-        ...interview,
-        candidateName: recoveryDraft.candidateName,
-        interviewerName: recoveryDraft.interviewerName,
-        activeItemId: recoveryDraft.activeItemId,
-        answers: recoveryDraft.answers,
-        revision: recoveryDraft.revision,
-      }
+      next = applyDraft(interview, recoveryDraft, recoveryDraft.revision)
       interviewRef.current = next
       setInterview(next)
       setDirty(true)
@@ -505,6 +489,14 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
     if (weightedAverage >= 3) return 'Mixed / debrief'
     return 'No hire'
   })()
+  let saveStatus = `Saved · revision ${interview.revision}`
+  if (saving) {
+    saveStatus = 'Saving…'
+  } else if (dirty && storageError) {
+    saveStatus = 'Unsaved changes are still open.'
+  } else if (dirty) {
+    saveStatus = 'Unsaved changes are saved in browser recovery.'
+  }
 
   return (
     <main className="preview-shell private-interview">
@@ -535,15 +527,7 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
       <div className="private-save-status" aria-live="polite">
         {saveError
           ? <p role="alert">{saveError}</p>
-          : <p>
-            {saving
-              ? 'Saving…'
-              : dirty
-                ? storageError
-                  ? 'Unsaved changes are still open.'
-                  : 'Unsaved changes are saved in browser recovery.'
-                : `Saved · revision ${interview.revision}`}
-          </p>}
+          : <p>{saveStatus}</p>}
         {saveError && dirty && !conflict && (
           <button type="button" className="preview-secondary" onClick={() => void save(interview)} disabled={saving}>
             Retry save
