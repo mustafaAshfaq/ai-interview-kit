@@ -1,0 +1,92 @@
+# Local authenticated catalog preview
+
+This is an opt-in, local-only preview of the current question catalog. It uses
+Keycloak for sign-in and PostgreSQL for Keycloak's local database. The BFF and
+Vite run on the host. This preview does not save interview sessions, migrate
+browser data, or provide recovery. Use synthetic data only.
+
+## Local bootstrap
+
+Requirements: Podman with `podman compose`, .NET 10 SDK, Node.js, and npm.
+
+1. Copy `infra/local/.env.example` to `infra/local/.env`. Set both password
+   values to locally generated, unique values; do not commit `.env`.
+2. Start the local identity provider and its database:
+
+   ```sh
+   cd infra/local
+   podman compose up -d
+   ```
+
+3. Open `http://127.0.0.1:8080`, sign in as `local-admin` using the bootstrap
+   password, and create the `interview-kit` realm. In Realm settings, disable
+   user registration.
+4. In the realm, create the realm role `interview-kit-user`. Create an OIDC
+   client `interview-kit-bff` with client authentication and standard flow
+   enabled; disable direct access grants. Add this redirect URI:
+   `http://127.0.0.1:5080/signin-oidc`. Add this post-logout redirect URI:
+   `http://127.0.0.1:5080/preview` and
+   `http://127.0.0.1:5173/preview`. Generate a client secret.
+5. Create a second confidential OIDC client, `interview-kit-admin-api`, with
+   service accounts enabled. Assign its service account the `view-users`,
+   `query-users`, and `view-realm` client roles from `realm-management`.
+   The BFF uses this client to fetch each user's current enabled state and
+   realm-role mappings on every protected request.
+6. Create users through the Keycloak administrator console. Grant
+   `interview-kit-user` only to accounts allowed to use the preview. Users
+   cannot self-register. Administrators manage credentials and password resets.
+7. Store both generated client secrets in .NET user-secrets (not in source or
+   browser code):
+
+   ```sh
+   dotnet user-secrets set "Authentication:ClientSecret" "<BFF client secret>" \
+     --project server/InterviewKit.Bff
+   dotnet user-secrets set "Keycloak:AdminClientSecret" "<admin API client secret>" \
+     --project server/InterviewKit.Bff
+   ```
+
+8. Build the React app before starting the BFF so the BFF can serve its
+   production-built files, then start both host processes:
+
+   ```sh
+   npm install
+   npm run build
+   dotnet run --project server/InterviewKit.Bff
+   ```
+
+   In a second terminal, run `npm run dev`. Open
+   `http://127.0.0.1:5173/preview`. Vite proxies `/bff` requests to the BFF.
+   The built app is also served by the BFF at
+   `http://127.0.0.1:5080/preview`.
+
+Run BFF tests with:
+
+```sh
+npm test
+dotnet test server/InterviewKit.Bff.Tests
+```
+
+## Local-only security and data limits
+
+Keycloak and PostgreSQL publish ports only on `127.0.0.1`; Kestrel binds only
+to loopback, and the BFF rejects non-loopback peers. Vite also binds to
+`127.0.0.1`. The preview uses HTTP without TLS and must never be exposed to
+remote clients or used as a production deployment. The session cookie is
+HttpOnly and same-origin; OIDC tokens are held in a server-side ticket store.
+CSRF tokens are required for sign-out. Sessions have a fixed 12-hour maximum
+with no sliding/inactivity renewal.
+
+Disabling a Keycloak account or removing its preview role blocks the next
+protected catalog request; the preview rechecks authorization every 30 seconds.
+If Keycloak cannot confirm current status, the BFF fails closed. CSRF-token
+issuance and sign-out require an authenticated session but remain available to
+revoked users so they can end their BFF and Keycloak sessions. Keycloak's admin
+API client is privileged and its client secret must remain in local
+user-secrets storage.
+
+The local PostgreSQL volume is unencrypted and has no backup or recovery
+configuration. It contains Keycloak data only in this preview; do not enter
+real candidate information. The existing browser interview at `/` retains its
+current local-storage behavior and is not imported, overwritten, or cleared by
+the authenticated `/preview` path. Persistence, recovery, and legacy import
+remain out of scope until their follow-up work is complete.

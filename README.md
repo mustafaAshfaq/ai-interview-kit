@@ -28,3 +28,8 @@ npm run dev
 npm run lint
 npm run build
 ```
+
+## Authenticated local preview
+
+The opt-in Keycloak-backed preview is local-only and synthetic-data-only. See
+[the bootstrap and security notes](docs/local-authenticated-preview.md).
