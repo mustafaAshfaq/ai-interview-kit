@@ -6,6 +6,137 @@ namespace InterviewKit.Bff.Tests;
 public sealed class PostgresInterviewRepositoryTests
 {
     [PostgresFact]
+    public async Task OwnershipRepairIsExplicitAtomicAndAudited()
+    {
+        var baseConnectionString = Environment.GetEnvironmentVariable(
+            "INTERVIEW_TEST_CONNECTION_STRING")!;
+        var schema = $"interview_test_{Guid.NewGuid():N}";
+        await using var admin = NpgsqlDataSource.Create(baseConnectionString);
+        await using (var connection = await admin.OpenConnectionAsync())
+        await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA \"{schema}\"", connection))
+        {
+            await createSchema.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            var connectionString = new NpgsqlConnectionStringBuilder(baseConnectionString)
+            {
+                SearchPath = schema,
+            }.ConnectionString;
+            await using var dataSource = NpgsqlDataSource.Create(connectionString);
+            var repository = new PostgresInterviewRepository(
+                dataSource,
+                new InterviewCatalog());
+            var selected = await repository.CreateAsync(
+                "old-subject",
+                "Same Candidate",
+                "Interviewer",
+                default);
+            var sameNameButUnselected = await repository.CreateAsync(
+                "old-subject",
+                "Same Candidate",
+                "Interviewer",
+                default);
+            var unrelatedNewOwnerRecord = await repository.CreateAsync(
+                "new-subject",
+                "Other Candidate",
+                "Interviewer",
+                default);
+
+            await using (var connection = await dataSource.OpenConnectionAsync())
+            await using (var trigger = new NpgsqlCommand(
+                """
+                CREATE FUNCTION reject_owner_repair_audit() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'audit unavailable';
+                END;
+                $$;
+                CREATE TRIGGER reject_owner_repair_audit
+                BEFORE INSERT ON interview_owner_repair_events
+                FOR EACH ROW EXECUTE FUNCTION reject_owner_repair_audit();
+                """,
+                connection))
+            {
+                await trigger.ExecuteNonQueryAsync();
+            }
+
+            await Assert.ThrowsAsync<PostgresException>(() =>
+                repository.RepairOwnershipAsync(
+                    "old-subject",
+                    "new-subject",
+                    [selected.Id],
+                    "local-admin",
+                    default));
+            Assert.NotNull(await repository.GetAsync(selected.Id, "old-subject", default));
+            Assert.Null(await repository.GetAsync(selected.Id, "new-subject", default));
+
+            await using (var connection = await dataSource.OpenConnectionAsync())
+            await using (var dropTrigger = new NpgsqlCommand(
+                """
+                DROP TRIGGER reject_owner_repair_audit ON interview_owner_repair_events;
+                DROP FUNCTION reject_owner_repair_audit();
+                """,
+                connection))
+            {
+                await dropTrigger.ExecuteNonQueryAsync();
+            }
+
+            await Assert.ThrowsAsync<InterviewOwnershipRepairException>(() =>
+                repository.RepairOwnershipAsync(
+                    "old-subject",
+                    "new-subject",
+                    [sameNameButUnselected.Id, Guid.NewGuid()],
+                    "local-admin",
+                    default));
+            Assert.NotNull(await repository.GetAsync(sameNameButUnselected.Id, "old-subject", default));
+
+            var repairId = await repository.RepairOwnershipAsync(
+                "old-subject",
+                "new-subject",
+                [selected.Id],
+                "local-admin",
+                default);
+
+            Assert.Null(await repository.GetAsync(selected.Id, "old-subject", default));
+            Assert.NotNull(await repository.GetAsync(selected.Id, "new-subject", default));
+            Assert.NotNull(await repository.GetAsync(sameNameButUnselected.Id, "old-subject", default));
+            Assert.Null(await repository.GetAsync(sameNameButUnselected.Id, "new-subject", default));
+            Assert.NotNull(await repository.GetAsync(unrelatedNewOwnerRecord.Id, "new-subject", default));
+            Assert.Equal(
+                [sameNameButUnselected.Id],
+                (await repository.ListAsync("old-subject", default)).Select(item => item.Id));
+            Assert.Equal(
+                2,
+                (await repository.ListAsync("new-subject", default)).Count);
+
+            await using var auditConnection = await dataSource.OpenConnectionAsync();
+            await using var audit = new NpgsqlCommand(
+                """
+                SELECT old_owner_id, new_owner_id, interview_ids, performed_by
+                FROM interview_owner_repair_events
+                WHERE repair_id = @repair_id
+                """,
+                auditConnection);
+            audit.Parameters.AddWithValue("repair_id", repairId);
+            await using var reader = await audit.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("old-subject", reader.GetString(0));
+            Assert.Equal("new-subject", reader.GetString(1));
+            Assert.Equal([selected.Id], reader.GetFieldValue<Guid[]>(2));
+            Assert.Equal("local-admin", reader.GetString(3));
+            Assert.False(await reader.ReadAsync());
+        }
+        finally
+        {
+            await using var connection = await admin.OpenConnectionAsync();
+            await using var dropSchema = new NpgsqlCommand($"DROP SCHEMA \"{schema}\" CASCADE", connection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresFact]
     public async Task WritesAreOwnerScopedAtomicAndRevisionChecked()
     {
         var baseConnectionString = Environment.GetEnvironmentVariable(

@@ -270,6 +270,23 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
     }
 
     [Fact]
+    public async Task OwnershipRepairIsNotExposedAsABrowserEndpoint()
+    {
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync(
+            "/bff/interviews/ownership-repair",
+            new
+            {
+                oldSubject = "old-subject",
+                newSubject = "new-subject",
+                interviewIds = new[] { Guid.NewGuid() },
+            });
+
+        Assert.Equal(System.Net.HttpStatusCode.MethodNotAllowed, response.StatusCode);
+    }
+
+    [Fact]
     public async Task PrivateInterviewUpdatesRejectInvalidScoresAndStaleRevisions()
     {
         factory.Interviews.Reset();
@@ -627,11 +644,12 @@ public sealed class MutableAuthorization : IKeycloakAuthorization
 {
     public AccessCheck Result { get; set; } = AccessCheck.Allowed;
     public int CallCount { get; private set; }
+    public Queue<AccessCheck> NextResults { get; } = new();
 
     public Task<AccessCheck> CheckAsync(string subject, CancellationToken cancellationToken)
     {
         CallCount++;
-        return Task.FromResult(Result);
+        return Task.FromResult(NextResults.TryDequeue(out var result) ? result : Result);
     }
 }
 
@@ -640,12 +658,15 @@ public sealed class FakeInterviewRepository(InterviewCatalog catalog) : IIntervi
     private readonly Dictionary<Guid, (string Owner, InterviewDetails Interview)> records = [];
     private readonly Dictionary<Guid, (int RemainingSeconds, DateTimeOffset? StartedAt)> timers = [];
     private readonly Dictionary<(string Owner, Guid ImportId), (Guid Id, string Fingerprint)> imports = [];
+    public List<(Guid RepairId, string OldOwner, string NewOwner, Guid[] InterviewIds, string PerformedBy)>
+        OwnershipRepairs { get; } = [];
 
     public void Reset()
     {
         records.Clear();
         timers.Clear();
         imports.Clear();
+        OwnershipRepairs.Clear();
     }
 
     public Task<IReadOnlyList<InterviewListItem>> ListAsync(
@@ -806,6 +827,29 @@ public sealed class FakeInterviewRepository(InterviewCatalog catalog) : IIntervi
             TimerRunning = updated.TimerRunning,
         });
         return Task.FromResult<InterviewTimerState?>(updated);
+    }
+
+    public Task<Guid> RepairOwnershipAsync(
+        string oldOwnerId,
+        string newOwnerId,
+        IReadOnlyCollection<Guid> interviewIds,
+        string performedBy,
+        CancellationToken cancellationToken)
+    {
+        var ids = interviewIds.ToArray();
+        if (ids.Any(id => !records.TryGetValue(id, out var record) || record.Owner != oldOwnerId))
+        {
+            throw new InterviewOwnershipRepairException("Every selected interview must belong to the verified old identity.");
+        }
+
+        foreach (var id in ids)
+        {
+            records[id] = (newOwnerId, records[id].Interview);
+        }
+
+        var repairId = Guid.NewGuid();
+        OwnershipRepairs.Add((repairId, oldOwnerId, newOwnerId, ids, performedBy));
+        return Task.FromResult(repairId);
     }
 
     private InterviewDetails ReadWithCurrentTimer(InterviewDetails interview)

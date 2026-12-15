@@ -8,7 +8,9 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Antiforgery;
 using Npgsql;
 
-var builder = WebApplication.CreateBuilder(args);
+var ownershipRepairRequested = InterviewOwnershipRepairCommand.IsRequested(args);
+var builder = WebApplication.CreateBuilder(
+    ownershipRepairRequested ? Array.Empty<string>() : args);
 
 builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 5080));
 builder.Services.AddDataProtection();
@@ -452,6 +454,25 @@ app.MapPut("/bff/interviews/{id:guid}", async (
 }).RequireAuthorization("CurrentAuthorizedUser");
 
 app.MapFallbackToFile("index.html").AllowAnonymous();
+
+if (ownershipRepairRequested)
+{
+    if (Console.IsInputRedirected)
+    {
+        Console.Error.WriteLine("Ownership repair requires an interactive local terminal.");
+        Environment.ExitCode = 2;
+        return;
+    }
+
+    await using var scope = app.Services.CreateAsyncScope();
+    Environment.ExitCode = await InterviewOwnershipRepairCommand.RunAsync(
+        args,
+        scope.ServiceProvider,
+        Console.In,
+        Console.Out);
+    return;
+}
+
 app.Run();
 
 static string? GetOwnerId(ClaimsPrincipal user)
