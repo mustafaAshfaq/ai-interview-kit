@@ -81,7 +81,8 @@ sign-out reports an error and can be retried. Sessions have a fixed 12-hour
 maximum with no sliding/inactivity renewal.
 
 Disabling a Keycloak account or removing its preview role blocks the next
-protected catalog request; the preview rechecks authorization every 30 seconds.
+protected request; the BFF rechecks authorization with Keycloak on every
+protected request.
 If Keycloak cannot confirm current status, the BFF fails closed. CSRF-token
 issuance and sign-out require an authenticated session but remain available to
 revoked users so they can end their BFF and Keycloak sessions. Keycloak's admin
