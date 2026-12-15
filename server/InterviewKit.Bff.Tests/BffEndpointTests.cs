@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -59,6 +60,31 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
         Assert.Contains("code_challenge=", location, StringComparison.Ordinal);
         Assert.Contains("code_challenge_method=S256", location, StringComparison.Ordinal);
         Assert.DoesNotContain("attacker.test", location, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(AccessCheck.Allowed)]
+    [InlineData(AccessCheck.Denied)]
+    [InlineData(AccessCheck.Unavailable)]
+    public async Task SignInRequiresCurrentAuthorization(AccessCheck authorizationResult)
+    {
+        factory.Authorization.Result = authorizationResult;
+        var options = factory.Services
+            .GetRequiredService<IOptionsMonitor<OpenIdConnectOptions>>()
+            .Get(OpenIdConnectDefaults.AuthenticationScheme);
+        var context = new TokenValidatedContext(
+            new DefaultHttpContext { RequestServices = factory.Services },
+            new AuthenticationScheme(
+                OpenIdConnectDefaults.AuthenticationScheme,
+                OpenIdConnectDefaults.AuthenticationScheme,
+                typeof(OpenIdConnectHandler)),
+            options,
+            new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "user-1")], "oidc")),
+            new AuthenticationProperties());
+
+        await options.Events.OnTokenValidated(context);
+
+        Assert.Equal(authorizationResult != AccessCheck.Allowed, context.Result?.Failure is not null);
     }
 
     [Fact]
