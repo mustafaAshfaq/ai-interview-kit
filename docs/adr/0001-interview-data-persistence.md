@@ -87,11 +87,11 @@ selected solely from the current static client.
   `updated_at`. The composite reference must ensure the item belongs to the
   interview's template version. Keep scores as integers constrained to 1–5;
   enforce interview ownership through the parent relationship and API.
-- **Recommendation**: derive from the evidence and versioned scoring rules, as
-  today. Do not store a duplicate computed value initially. If an auditable
-  final decision is later required, store a completion-time snapshot with
-  calculation/template version and distinguish it from the calculated
-  recommendation.
+- **Recommendation**: derive from the evidence and scoring rules for the
+  interview's template version. Do not store a duplicate computed value
+  initially. If an auditable final decision is later required, store a
+  completion-time snapshot with calculation/template version and distinguish
+  it from the calculated recommendation.
 
 Index interviews by `(owner_id, started_at DESC)` for history and by status if
 an active-session view is added. The evidence primary key supports item
@@ -113,15 +113,16 @@ forward migration and document rollback or restore steps.
 
 The first server-enabled client should recognize local schema version 1, keep
 the existing record until an authenticated user explicitly chooses to import,
-validate it, and submit it through the API. Map item IDs against the recorded
-template version; surface unsupported IDs or invalid values for recovery
-instead of silently dropping notes. Make import idempotent with a generated
-migration ID, show success only after the server confirms the transaction,
-and offer export/retry if upload fails. Delete local data only after explicit
-user confirmation following a verified successful import. There is currently
-no established user identity or catalog/template version in the stored record,
-so identity matching and old-record mapping must be designed before enabling
-automatic migration.
+validate it, and submit it through the API. Map item IDs with an explicit
+compatibility mapping from local schema version 1 to the target template
+version; the stored record does not identify a catalog version, so do not infer
+one. Surface unsupported IDs or invalid values for recovery instead of
+silently dropping notes. Make import idempotent with a generated migration ID,
+show success only after the server confirms the transaction, and offer
+export/retry if upload fails. Delete local data only after explicit user
+confirmation following a verified successful import. The stored record also
+has no established user identity, so the import flow must define identity
+matching and legacy item mapping before it can be enabled.
 
 ## Security, operations, and risks
 
