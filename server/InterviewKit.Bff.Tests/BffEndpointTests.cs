@@ -24,6 +24,21 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
     public BffEndpointTests(BffApplicationFactory factory) => this.factory = factory;
 
     [Fact]
+    public void SessionCookieUsesLocalOnlyAbsoluteLifetime()
+    {
+        var options = factory.Services
+            .GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>()
+            .Get(CookieAuthenticationDefaults.AuthenticationScheme);
+
+        Assert.Equal("interview-kit.session", options.Cookie.Name);
+        Assert.True(options.Cookie.HttpOnly);
+        Assert.Equal(Microsoft.AspNetCore.Http.SameSiteMode.Lax, options.Cookie.SameSite);
+        Assert.Equal(Microsoft.AspNetCore.Http.CookieSecurePolicy.None, options.Cookie.SecurePolicy);
+        Assert.Equal(TimeSpan.FromHours(12), options.ExpireTimeSpan);
+        Assert.False(options.SlidingExpiration);
+    }
+
+    [Fact]
     public async Task LoginStartsAuthorizationCodeFlowWithPkce()
     {
         using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
