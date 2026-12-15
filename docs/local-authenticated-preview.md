@@ -77,6 +77,37 @@ changes require a new version; never overwrite a stored version. Export a
 reviewed snapshot with `npm run export:interview-template -- v2` for the next
 catalog version, then commit it alongside the prior version.
 
+## Repairing ownership after identity loss
+
+The local administrator may repair ownership only after verifying the exact old
+and new Keycloak subject IDs from trusted identity records. The old account may
+no longer exist in Keycloak, so verify its subject from a trusted pre-loss
+record; if either identity cannot be verified, stop. Do not infer identity or
+select interviews by candidate name, account name, or email. If identity or
+data cannot be verified, loss may be permanent; this installation has no
+backups.
+
+The new subject must still identify an enabled Keycloak user with the
+`interview-kit-user` role. From an interactive local terminal, select each
+interview by its exact UUID:
+
+```sh
+dotnet run --project server/InterviewKit.Bff -- repair-interview-ownership \
+  --verified-old-subject "<verified-old-subject>" \
+  --verified-new-subject "<verified-new-subject>" \
+  --interview-id "<interview-uuid>" \
+  --interview-id "<another-interview-uuid>"
+```
+
+The command is not an HTTP endpoint and refuses redirected/non-interactive
+input. It displays the selected IDs and requires typing
+`TRANSFER <new-subject> <count>` before it proceeds. The operation changes only
+those records in one transaction; the transaction rolls back unless every
+selected UUID belongs to the verified old subject and the audit event is
+recorded. The database audit event stores the old/new subject IDs, selected
+UUIDs, local operator account, and timestamp—not interview notes, credentials,
+or tokens. Browser drafts are isolated by identity and are never transferred.
+
 Run BFF tests with:
 
 ```sh
@@ -89,7 +120,9 @@ dotnet test server/InterviewKit.Bff.Tests
 Keycloak and PostgreSQL publish ports only on `127.0.0.1`; Kestrel binds only
 to loopback, and the BFF rejects non-loopback peers. Vite also binds to
 `127.0.0.1`. The preview uses HTTP without TLS and must never be exposed to
-remote clients or used as a production deployment. The session cookie is
+remote clients or used as a production deployment. Unencrypted data, local
+HTTP, and no backups are accepted only for this loopback-only local
+installation, not for shared or remote deployments. The session cookie is
 HttpOnly and same-origin; OIDC tokens are held in a server-side ticket store.
 CSRF tokens are required for sign-out. The BFF ends the Keycloak session
 server-to-server before clearing its cookie; if Keycloak is unavailable,

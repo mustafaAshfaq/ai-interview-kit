@@ -230,6 +230,12 @@ public interface IInterviewRepository
         string ownerId,
         bool running,
         CancellationToken cancellationToken);
+    Task<Guid> RepairOwnershipAsync(
+        string oldOwnerId,
+        string newOwnerId,
+        IReadOnlyCollection<Guid> interviewIds,
+        string performedBy,
+        CancellationToken cancellationToken);
 }
 
 public sealed class PostgresInterviewRepository(
@@ -691,6 +697,104 @@ public sealed class PostgresInterviewRepository(
         return InterviewTimer.Calculate(remainingSeconds, startedAt, now);
     }
 
+    public async Task<Guid> RepairOwnershipAsync(
+        string oldOwnerId,
+        string newOwnerId,
+        IReadOnlyCollection<Guid> interviewIds,
+        string performedBy,
+        CancellationToken cancellationToken)
+    {
+        if (!IsValidOwnerId(oldOwnerId)
+            || !IsValidOwnerId(newOwnerId)
+            || string.Equals(oldOwnerId, newOwnerId, StringComparison.Ordinal)
+            || interviewIds.Count == 0
+            || interviewIds.Any(id => id == Guid.Empty)
+            || interviewIds.Distinct().Count() != interviewIds.Count
+            || string.IsNullOrWhiteSpace(performedBy)
+            || performedBy.Length > 255)
+        {
+            throw new ArgumentException("Ownership repair identifiers are invalid.");
+        }
+
+        await EnsureInitializedAsync(cancellationToken);
+        var selectedIds = interviewIds.ToArray();
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted,
+            cancellationToken);
+
+        var selectedOwners = new Dictionary<Guid, string>();
+        await using (var read = new NpgsqlCommand(
+            """
+            SELECT id, owner_id
+            FROM interviews
+            WHERE id = ANY(@interview_ids)
+            FOR UPDATE
+            """,
+            connection,
+            transaction))
+        {
+            read.Parameters.Add("interview_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid)
+                .Value = selectedIds;
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                selectedOwners.Add(reader.GetGuid(0), reader.GetString(1));
+            }
+        }
+
+        if (selectedOwners.Count != selectedIds.Length
+            || selectedOwners.Values.Any(owner =>
+                !string.Equals(owner, oldOwnerId, StringComparison.Ordinal)))
+        {
+            throw new InterviewOwnershipRepairException(
+                "Every selected interview must exist and belong to the verified old identity; no records were changed.");
+        }
+
+        await using (var update = new NpgsqlCommand(
+            """
+            UPDATE interviews
+            SET owner_id = @new_owner_id
+            WHERE id = ANY(@interview_ids) AND owner_id = @old_owner_id
+            """,
+            connection,
+            transaction))
+        {
+            update.Parameters.AddWithValue("new_owner_id", newOwnerId);
+            update.Parameters.AddWithValue("old_owner_id", oldOwnerId);
+            update.Parameters.Add("interview_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid)
+                .Value = selectedIds;
+            if (await update.ExecuteNonQueryAsync(cancellationToken) != selectedIds.Length)
+            {
+                throw new InterviewOwnershipRepairException(
+                    "The selected interviews changed during repair; no records were changed.");
+            }
+        }
+
+        var repairId = Guid.NewGuid();
+        await using (var audit = new NpgsqlCommand(
+            """
+            INSERT INTO interview_owner_repair_events
+                (repair_id, old_owner_id, new_owner_id, interview_ids, performed_by)
+            VALUES
+                (@repair_id, @old_owner_id, @new_owner_id, @interview_ids, @performed_by)
+            """,
+            connection,
+            transaction))
+        {
+            audit.Parameters.AddWithValue("repair_id", repairId);
+            audit.Parameters.AddWithValue("old_owner_id", oldOwnerId);
+            audit.Parameters.AddWithValue("new_owner_id", newOwnerId);
+            audit.Parameters.Add("interview_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid)
+                .Value = selectedIds;
+            audit.Parameters.AddWithValue("performed_by", performedBy);
+            await audit.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return repairId;
+    }
+
     private async Task EnsureInitializedAsync(CancellationToken cancellationToken)
     {
         if (initialized)
@@ -796,6 +900,29 @@ public sealed class PostgresInterviewRepository(
                 await markMigration.ExecuteNonQueryAsync(cancellationToken);
             }
 
+            await using var repairMigrationCheck = new NpgsqlCommand(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 4)",
+                connection,
+                transaction);
+            var repairMigrationApplied =
+                (bool)(await repairMigrationCheck.ExecuteScalarAsync(cancellationToken))!;
+            if (!repairMigrationApplied)
+            {
+                await using (var migration = new NpgsqlCommand(
+                    ReadResource("InterviewKit.Bff.Migrations.004_ownership_repair.sql"),
+                    connection,
+                    transaction))
+                {
+                    await migration.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                await using var markMigration = new NpgsqlCommand(
+                    "INSERT INTO schema_migrations (version) VALUES (4)",
+                    connection,
+                    transaction);
+                await markMigration.ExecuteNonQueryAsync(cancellationToken);
+            }
+
             foreach (var version in catalog.Versions)
             {
                 var versionSnapshot = catalog.GetSnapshot(version).GetRawText();
@@ -846,4 +973,9 @@ public sealed class PostgresInterviewRepository(
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
     }
+
+    private static bool IsValidOwnerId(string ownerId) =>
+        !string.IsNullOrWhiteSpace(ownerId)
+        && ownerId.Length <= 255
+        && !ownerId.Any(character => char.IsControl(character) || char.IsWhiteSpace(character));
 }

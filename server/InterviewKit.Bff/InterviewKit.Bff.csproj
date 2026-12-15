@@ -14,5 +14,6 @@
     <EmbeddedResource Include="Migrations/001_initial.sql" />
     <EmbeddedResource Include="Migrations/002_interview_timer.sql" />
     <EmbeddedResource Include="Migrations/003_legacy_import_receipts.sql" />
+    <EmbeddedResource Include="Migrations/004_ownership_repair.sql" />
   </ItemGroup>
 </Project>
