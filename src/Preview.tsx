@@ -268,18 +268,22 @@ function LegacyImportPanel() {
   const timerPreview = legacyRecord?.kind === 'valid'
     ? calculateLegacyTimerPreview(legacyRecord.session, source.previewedAt)
     : null
+  const correctedRemainingSeconds = Number(correctedRemaining)
   const canImportLegacy = legacyRecord?.kind === 'valid'
     && Boolean(legacyRecord.session.startedAt)
     && timerPreview !== null
     && (!timerPreview.requiresCorrection
-      || (Number.isInteger(Number(correctedRemaining))
+      || (Number.isInteger(correctedRemainingSeconds)
         && correctedRemaining.trim() !== ''
-        && Number(correctedRemaining) >= 0
-        && Number(correctedRemaining) <= 3600
+        && correctedRemainingSeconds >= 0
+        && correctedRemainingSeconds <= 3600
         && timerCorrectionConfirmed))
 
   async function importLegacyInterview() {
     if (!legacyRaw || legacyRecord?.kind !== 'valid' || !canImportLegacy) return
+    const session = legacyRecord.session
+    const startedAt = session.startedAt
+    if (!startedAt) return
     setImporting(true)
     setImportError('')
     try {
@@ -290,8 +294,7 @@ function LegacyImportPanel() {
       if (!csrf.ok) throw new Error('Could not prepare a secure import request.')
       const { requestToken } = await csrf.json() as { requestToken: string }
 
-      const session = legacyRecord.session
-      const stableImportId = await createLegacyImportId(session.startedAt!)
+      const stableImportId = await createLegacyImportId(startedAt)
       const sourceFingerprint = await createLegacyImportFingerprint(legacyRaw)
       const timestampCorrection = timerPreview?.requiresCorrection ?? false
       const requestPreviewedAt = timerCorrectionConfirmedAt ?? source.previewedAt
@@ -314,7 +317,7 @@ function LegacyImportPanel() {
           lastTickAtMilliseconds: typeof session.lastTickAt === 'number'
             ? session.lastTickAt
             : null,
-          correctedRemainingSeconds: timestampCorrection ? Number(correctedRemaining) : null,
+          correctedRemainingSeconds: timestampCorrection ? correctedRemainingSeconds : null,
           timerCorrectionConfirmed: timestampCorrection,
           previewedAt: new Date(source.previewedAt).toISOString(),
           timerCorrectionConfirmedAt: timestampCorrection
@@ -329,11 +332,13 @@ function LegacyImportPanel() {
         }),
       })
       if (!response.ok) {
-        throw new Error(response.status === 400
-          ? 'The server rejected this interview or timer correction. The browser copy is unchanged.'
-          : response.status === 409
-            ? 'This browser interview changed after a previous attempt. The earlier import was not duplicated; keep and review the browser copy.'
-            : 'The import was not confirmed by the server. The browser copy is unchanged; retrying is safe.')
+        let message = 'The import was not confirmed by the server. The browser copy is unchanged; retrying is safe.'
+        if (response.status === 400) {
+          message = 'The server rejected this interview or timer correction. The browser copy is unchanged.'
+        } else if (response.status === 409) {
+          message = 'This browser interview changed after a previous attempt. The earlier import was not duplicated; keep and review the browser copy.'
+        }
+        throw new Error(message)
       }
 
       const imported = await response.json() as { id?: unknown }
