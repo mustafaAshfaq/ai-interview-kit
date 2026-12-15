@@ -13,6 +13,7 @@ interface Interview {
   interviewerName: string
   activeItemId: string
   remainingSeconds: number
+  timerRunning: boolean
   revision: number
   answers: Record<string, Answer>
   template: {
@@ -34,9 +35,13 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
   const [interview, setInterview] = useState<Interview | null>(null)
   const [loadError, setLoadError] = useState('')
   const [saveError, setSaveError] = useState('')
+  const [timerError, setTimerError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [timerBusy, setTimerBusy] = useState(false)
   const [dirty, setDirty] = useState(false)
   const changeCounter = useRef(0)
+  const [timerAnchor, setTimerAnchor] = useState(0)
+  const [timerClock, setTimerClock] = useState(0)
 
   useEffect(() => {
     let active = true
@@ -48,13 +53,33 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
         ? 'This interview is unavailable.'
         : 'Could not load this interview.')
       const loaded = await response.json() as Interview
-      if (active) setInterview(loaded)
+      if (active) {
+        const anchor = performance.now()
+        setTimerAnchor(anchor)
+        setTimerClock(anchor)
+        setInterview(loaded)
+      }
     }).catch((error: unknown) => {
       if (active) setLoadError(error instanceof Error ? error.message : 'Could not load this interview.')
     })
 
     return () => { active = false }
   }, [interviewId])
+
+  useEffect(() => {
+    if (!interview?.timerRunning) return
+    const intervalId = window.setInterval(() => {
+      const now = performance.now()
+      setTimerClock(now)
+      const elapsed = Math.floor(Math.max(0, now - timerAnchor) / 1000)
+      if (elapsed >= interview.remainingSeconds) {
+        setInterview((current) => current
+          ? { ...current, remainingSeconds: 0, timerRunning: false }
+          : current)
+      }
+    }, 1000)
+    return () => window.clearInterval(intervalId)
+  }, [interview?.remainingSeconds, interview?.timerRunning, timerAnchor])
 
   const sections = interview?.template.sections ?? EMPTY_SECTIONS
   const items = useMemo(
@@ -84,7 +109,6 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
           candidateName: next.candidateName,
           interviewerName: next.interviewerName,
           activeItemId: next.activeItemId,
-          remainingSeconds: next.remainingSeconds,
           expectedRevision: next.revision,
           answers: next.answers,
         }),
@@ -103,6 +127,38 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
       setSaving(false)
     }
   }, [interviewId])
+
+  async function toggleTimer() {
+    if (!interview) return
+    setTimerBusy(true)
+    setTimerError('')
+    try {
+      const csrf = await fetch('/bff/csrf', { credentials: 'same-origin', cache: 'no-store' })
+      if (!csrf.ok) throw new Error('Could not prepare a secure timer request.')
+      const { requestToken } = await csrf.json() as { requestToken: string }
+      const response = await fetch(`/bff/interviews/${interviewId}/timer`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-TOKEN': requestToken,
+        },
+        body: JSON.stringify({ running: !interview.timerRunning }),
+      })
+      if (!response.ok) throw new Error('Could not update the interview timer. No timer change was confirmed.')
+      const timer = await response.json() as Pick<Interview, 'remainingSeconds' | 'timerRunning'>
+      const anchor = performance.now()
+      setTimerAnchor(anchor)
+      setTimerClock(anchor)
+      setInterview((current) => current
+        ? { ...current, ...timer }
+        : current)
+    } catch (error) {
+      setTimerError(error instanceof Error ? error.message : 'Could not update the interview timer.')
+    } finally {
+      setTimerBusy(false)
+    }
+  }
 
   useEffect(() => {
     if (!interview || !dirty || saving || saveError) return
@@ -150,6 +206,13 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
   }
 
   const activeSection = sections.find((section) => section.id === activeItem.sectionId)!
+  const remainingSeconds = Math.max(
+    0,
+    interview.remainingSeconds - (interview.timerRunning
+      ? Math.floor(Math.max(0, timerClock - timerAnchor) / 1000)
+      : 0),
+  )
+  const timerRunning = interview.timerRunning && remainingSeconds > 0
   const scored = items.flatMap((item) => {
     const score = answers[item.id]?.score
     return score ? [{ item, score }] : []
@@ -190,6 +253,17 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
           {interview.interviewerName && <p>Interviewer: {interview.interviewerName}</p>}
         </div>
         <div className="private-actions">
+          <div className={`private-timer${remainingSeconds <= 5 * 60 ? ' urgent' : ''}`} aria-live="polite">
+            <span>{`${Math.floor(remainingSeconds / 60).toString().padStart(2, '0')}:${(remainingSeconds % 60).toString().padStart(2, '0')}`}</span>
+            <button
+              type="button"
+              className="preview-secondary"
+              onClick={() => void toggleTimer()}
+              disabled={timerBusy || remainingSeconds === 0}
+            >
+              {timerBusy ? 'Updating…' : timerRunning ? 'Pause' : 'Resume'}
+            </button>
+          </div>
           <button type="button" className="preview-secondary" onClick={onBack}>All interviews</button>
           <button type="button" className="preview-secondary" onClick={() => window.print()}>Print</button>
           <button type="button" className="preview-secondary" onClick={onSignOut}>Sign out</button>
@@ -198,6 +272,7 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
 
       <div className="private-save-status" aria-live="polite">
         {saveError ? <p role="alert">{saveError}</p> : <p>{saving ? 'Saving…' : `Saved · revision ${interview.revision}`}</p>}
+        {timerError && <p role="alert">{timerError}</p>}
       </div>
 
       <div className="private-interview-layout">

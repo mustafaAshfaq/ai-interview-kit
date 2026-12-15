@@ -86,17 +86,38 @@ public sealed record InterviewDetails(
     string TemplateVersion,
     string ActiveItemId,
     int RemainingSeconds,
+    bool TimerRunning,
     long Revision,
     Dictionary<string, InterviewAnswer> Answers,
     JsonElement Template);
 
 public sealed record CreateInterviewRequest(string? CandidateName, string? InterviewerName);
 
+public sealed record SetInterviewTimerRequest(bool? Running);
+
+public sealed record InterviewTimerState(int RemainingSeconds, bool TimerRunning);
+
+public static class InterviewTimer
+{
+    public static InterviewTimerState Calculate(
+        int remainingSeconds,
+        DateTimeOffset? startedAt,
+        DateTimeOffset now)
+    {
+        var elapsed = startedAt is null || now <= startedAt.Value
+            ? 0
+            : (int)Math.Min(int.MaxValue, Math.Floor((now - startedAt.Value).TotalSeconds));
+        var remaining = remainingSeconds <= 0 || elapsed >= remainingSeconds
+            ? 0
+            : remainingSeconds - elapsed;
+        return new InterviewTimerState(remaining, startedAt is not null && remaining > 0);
+    }
+}
+
 public sealed record SaveInterviewRequest(
     string? CandidateName,
     string? InterviewerName,
     string? ActiveItemId,
-    int RemainingSeconds,
     long ExpectedRevision,
     Dictionary<string, InterviewAnswer>? Answers);
 
@@ -121,13 +142,20 @@ public interface IInterviewRepository
         string ownerId,
         SaveInterviewRequest request,
         CancellationToken cancellationToken);
+    Task<InterviewTimerState?> SetTimerRunningAsync(
+        Guid id,
+        string ownerId,
+        bool running,
+        CancellationToken cancellationToken);
 }
 
 public sealed class PostgresInterviewRepository(
     NpgsqlDataSource dataSource,
-    InterviewCatalog catalog) : IInterviewRepository
+    InterviewCatalog catalog,
+    TimeProvider? timeProvider = null) : IInterviewRepository
 {
     private readonly SemaphoreSlim initializationLock = new(1, 1);
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
     private bool initialized;
 
     public async Task<IReadOnlyList<InterviewListItem>> ListAsync(
@@ -172,6 +200,7 @@ public sealed class PostgresInterviewRepository(
             """
             SELECT i.id, i.candidate_name, i.interviewer_name, i.started_at,
                    i.template_version, i.active_item_id, i.remaining_seconds, i.revision,
+                   i.timer_started_at,
                    t.snapshot
             FROM interviews i
             JOIN interview_templates t USING (template_version)
@@ -182,6 +211,8 @@ public sealed class PostgresInterviewRepository(
         command.Parameters.AddWithValue("owner_id", ownerId);
 
         InterviewDetails? interview;
+        int storedRemainingSeconds;
+        DateTimeOffset? timerStartedAt;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             if (!await reader.ReadAsync(cancellationToken))
@@ -189,7 +220,15 @@ public sealed class PostgresInterviewRepository(
                 return null;
             }
 
-            using var template = JsonDocument.Parse(reader.GetString(8));
+            using var template = JsonDocument.Parse(reader.GetString(9));
+            storedRemainingSeconds = reader.GetInt32(6);
+            timerStartedAt = reader.IsDBNull(8)
+                ? null
+                : reader.GetFieldValue<DateTimeOffset>(8);
+            var timer = InterviewTimer.Calculate(
+                storedRemainingSeconds,
+                timerStartedAt,
+                clock.GetUtcNow());
             interview = new InterviewDetails(
                 reader.GetGuid(0),
                 reader.GetString(1),
@@ -197,10 +236,29 @@ public sealed class PostgresInterviewRepository(
                 reader.GetFieldValue<DateTimeOffset>(3),
                 reader.GetString(4),
                 reader.GetString(5),
-                reader.GetInt32(6),
+                timer.RemainingSeconds,
+                timer.TimerRunning,
                 reader.GetInt64(7),
                 new Dictionary<string, InterviewAnswer>(StringComparer.Ordinal),
                 template.RootElement.Clone());
+        }
+
+        if (timerStartedAt is not null && interview!.RemainingSeconds == 0)
+        {
+            await using var expire = new NpgsqlCommand(
+                """
+                UPDATE interviews
+                SET remaining_seconds = 0, timer_started_at = NULL
+                WHERE id = @id AND owner_id = @owner_id
+                  AND remaining_seconds = @remaining_seconds
+                  AND timer_started_at = @timer_started_at
+                """,
+                connection);
+            expire.Parameters.AddWithValue("id", id);
+            expire.Parameters.AddWithValue("owner_id", ownerId);
+            expire.Parameters.AddWithValue("remaining_seconds", storedRemainingSeconds);
+            expire.Parameters.Add("timer_started_at", NpgsqlDbType.TimestampTz).Value = timerStartedAt.Value;
+            await expire.ExecuteNonQueryAsync(cancellationToken);
         }
 
         await using var evidenceCommand = new NpgsqlCommand(
@@ -261,6 +319,7 @@ public sealed class PostgresInterviewRepository(
             catalog.Version,
             catalog.FirstItemId,
             3600,
+            false,
             1,
             new Dictionary<string, InterviewAnswer>(StringComparer.Ordinal),
             catalog.Snapshot);
@@ -283,7 +342,6 @@ public sealed class PostgresInterviewRepository(
             SET candidate_name = @candidate_name,
                 interviewer_name = @interviewer_name,
                 active_item_id = @active_item_id,
-                remaining_seconds = @remaining_seconds,
                 revision = revision + 1
             WHERE id = @id AND owner_id = @owner_id AND revision = @expected_revision
             RETURNING revision
@@ -293,7 +351,6 @@ public sealed class PostgresInterviewRepository(
         command.Parameters.AddWithValue("candidate_name", request.CandidateName!);
         command.Parameters.AddWithValue("interviewer_name", request.InterviewerName!);
         command.Parameters.AddWithValue("active_item_id", request.ActiveItemId!);
-        command.Parameters.AddWithValue("remaining_seconds", request.RemainingSeconds);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner_id", ownerId);
         command.Parameters.AddWithValue("expected_revision", request.ExpectedRevision);
@@ -345,6 +402,81 @@ public sealed class PostgresInterviewRepository(
         return InterviewUpdateResult.Updated;
     }
 
+    public async Task<InterviewTimerState?> SetTimerRunningAsync(
+        Guid id,
+        string ownerId,
+        bool running,
+        CancellationToken cancellationToken)
+    {
+        await EnsureInitializedAsync(cancellationToken);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted,
+            cancellationToken);
+        int remainingSeconds;
+        DateTimeOffset? startedAt;
+        await using (var read = new NpgsqlCommand(
+            """
+            SELECT remaining_seconds, timer_started_at
+            FROM interviews
+            WHERE id = @id AND owner_id = @owner_id
+            FOR UPDATE
+            """,
+            connection,
+            transaction))
+        {
+            read.Parameters.AddWithValue("id", id);
+            read.Parameters.AddWithValue("owner_id", ownerId);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return null;
+            }
+
+            remainingSeconds = reader.GetInt32(0);
+            startedAt = reader.IsDBNull(1) ? null : reader.GetFieldValue<DateTimeOffset>(1);
+        }
+
+        var now = clock.GetUtcNow();
+        var current = InterviewTimer.Calculate(remainingSeconds, startedAt, now);
+        var shouldRun = running && current.RemainingSeconds > 0;
+        var changed = false;
+        if (startedAt is not null && (!shouldRun || !current.TimerRunning))
+        {
+            remainingSeconds = current.RemainingSeconds;
+            startedAt = null;
+            changed = true;
+        }
+        else if (startedAt is null && shouldRun)
+        {
+            startedAt = now;
+            changed = true;
+        }
+
+        if (changed)
+        {
+            await using var update = new NpgsqlCommand(
+                """
+                UPDATE interviews
+                SET remaining_seconds = @remaining_seconds,
+                    timer_started_at = @timer_started_at
+                WHERE id = @id AND owner_id = @owner_id
+                """,
+                connection,
+                transaction);
+            update.Parameters.AddWithValue("remaining_seconds", remainingSeconds);
+            update.Parameters.Add("timer_started_at", NpgsqlDbType.TimestampTz).Value =
+                startedAt is null ? DBNull.Value : startedAt.Value;
+            update.Parameters.AddWithValue("id", id);
+            update.Parameters.AddWithValue("owner_id", ownerId);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return InterviewTimer.Calculate(remainingSeconds, startedAt, now);
+    }
+
     private async Task EnsureInitializedAsync(CancellationToken cancellationToken)
     {
         if (initialized)
@@ -386,8 +518,8 @@ public sealed class PostgresInterviewRepository(
                 "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 1)",
                 connection,
                 transaction);
-            var migrationApplied = (bool)(await migrationCheck.ExecuteScalarAsync(cancellationToken))!;
-            if (!migrationApplied)
+            var initialMigrationApplied = (bool)(await migrationCheck.ExecuteScalarAsync(cancellationToken))!;
+            if (!initialMigrationApplied)
             {
                 await using (var migration = new NpgsqlCommand(
                     ReadResource("InterviewKit.Bff.Migrations.001_initial.sql"),
@@ -399,6 +531,29 @@ public sealed class PostgresInterviewRepository(
 
                 await using var markMigration = new NpgsqlCommand(
                     "INSERT INTO schema_migrations (version) VALUES (1)",
+                    connection,
+                    transaction);
+                await markMigration.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            await using var timerMigrationCheck = new NpgsqlCommand(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 2)",
+                connection,
+                transaction);
+            var timerMigrationApplied =
+                (bool)(await timerMigrationCheck.ExecuteScalarAsync(cancellationToken))!;
+            if (!timerMigrationApplied)
+            {
+                await using (var migration = new NpgsqlCommand(
+                    ReadResource("InterviewKit.Bff.Migrations.002_interview_timer.sql"),
+                    connection,
+                    transaction))
+                {
+                    await migration.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                await using var markMigration = new NpgsqlCommand(
+                    "INSERT INTO schema_migrations (version) VALUES (2)",
                     connection,
                     transaction);
                 await markMigration.ExecuteNonQueryAsync(cancellationToken);

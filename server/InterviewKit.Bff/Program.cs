@@ -313,6 +313,38 @@ app.MapGet("/bff/interviews/{id:guid}", async (
     return interview is null ? Results.NotFound() : Results.Ok(interview);
 }).RequireAuthorization("CurrentAuthorizedUser");
 
+app.MapPost("/bff/interviews/{id:guid}/timer", async (
+    Guid id,
+    HttpContext context,
+    SetInterviewTimerRequest request,
+    IAntiforgery antiforgery,
+    IInterviewRepository interviews,
+    CancellationToken cancellationToken) =>
+{
+    if (!await HasValidCsrfToken(context, antiforgery))
+    {
+        return Results.BadRequest(new { error = "A valid CSRF token is required." });
+    }
+
+    if (request.Running is null)
+    {
+        return Results.BadRequest(new { error = "A timer state is required." });
+    }
+
+    var ownerId = GetOwnerId(context.User);
+    if (ownerId is null)
+    {
+        return Results.Unauthorized();
+    }
+
+    var timer = await interviews.SetTimerRunningAsync(
+        id,
+        ownerId,
+        request.Running.Value,
+        cancellationToken);
+    return timer is null ? Results.NotFound() : Results.Ok(timer);
+}).RequireAuthorization("CurrentAuthorizedUser");
+
 app.MapPut("/bff/interviews/{id:guid}", async (
     Guid id,
     HttpContext context,
@@ -345,7 +377,6 @@ app.MapPut("/bff/interviews/{id:guid}", async (
         || interviewerName.Length > 200
         || request.ActiveItemId is null
         || !catalog.ContainsItem(existing.TemplateVersion, request.ActiveItemId)
-        || request.RemainingSeconds is < 0 or > 3600
         || request.ExpectedRevision < 1
         || request.Answers is null
         || request.Answers.Any(answer =>

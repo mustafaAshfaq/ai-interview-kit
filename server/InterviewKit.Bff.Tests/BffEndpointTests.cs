@@ -287,7 +287,6 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
                 created.CandidateName,
                 created.InterviewerName,
                 created.ActiveItemId,
-                created.RemainingSeconds,
                 created.Revision,
                 new Dictionary<string, InterviewAnswer>
                 {
@@ -299,7 +298,6 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
             created.CandidateName,
             created.InterviewerName,
             created.ActiveItemId,
-            created.RemainingSeconds,
             created.Revision,
             new Dictionary<string, InterviewAnswer>
             {
@@ -315,6 +313,53 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
             $"/bff/interviews/{created.Id}");
         Assert.Equal("Evidence remains private.", saved?.Answers[created.ActiveItemId].Notes);
         Assert.Equal(4, saved?.Answers[created.ActiveItemId].Score);
+    }
+
+    [Fact]
+    public async Task PrivateInterviewTimerActionsRequireCsrfAndAreOwnerScoped()
+    {
+        factory.Interviews.Reset();
+        using var owner = factory.CreateClient();
+        owner.DefaultRequestHeaders.Add("X-CSRF-TOKEN", await GetRequestToken(owner));
+        var createdResponse = await owner.PostAsJsonAsync(
+            "/bff/interviews",
+            new CreateInterviewRequest("Timer Candidate", ""));
+        var created = await createdResponse.Content.ReadFromJsonAsync<InterviewDetails>();
+        Assert.NotNull(created);
+
+        using var withoutCsrf = factory.CreateClient();
+        Assert.Equal(
+            System.Net.HttpStatusCode.BadRequest,
+            (await withoutCsrf.PostAsJsonAsync(
+                $"/bff/interviews/{created.Id}/timer",
+                new SetInterviewTimerRequest(true))).StatusCode);
+
+        using var otherOwner = factory.CreateClient();
+        otherOwner.DefaultRequestHeaders.Add("X-Test-Subject", "user-2");
+        otherOwner.DefaultRequestHeaders.Add("X-CSRF-TOKEN", await GetRequestToken(otherOwner));
+        Assert.Equal(
+            System.Net.HttpStatusCode.NotFound,
+            (await otherOwner.PostAsJsonAsync(
+                $"/bff/interviews/{created.Id}/timer",
+                new SetInterviewTimerRequest(true))).StatusCode);
+
+        Assert.Equal(
+            System.Net.HttpStatusCode.BadRequest,
+            (await owner.PostAsJsonAsync($"/bff/interviews/{created.Id}/timer", new { })).StatusCode);
+
+        var started = await owner.PostAsJsonAsync(
+            $"/bff/interviews/{created.Id}/timer",
+            new SetInterviewTimerRequest(true));
+        Assert.Equal(System.Net.HttpStatusCode.OK, started.StatusCode);
+        var startedState = await started.Content.ReadFromJsonAsync<InterviewTimerState>();
+        Assert.True(startedState?.TimerRunning);
+
+        var paused = await owner.PostAsJsonAsync(
+            $"/bff/interviews/{created.Id}/timer",
+            new SetInterviewTimerRequest(false));
+        Assert.Equal(System.Net.HttpStatusCode.OK, paused.StatusCode);
+        var pausedState = await paused.Content.ReadFromJsonAsync<InterviewTimerState>();
+        Assert.False(pausedState?.TimerRunning);
     }
 
     [Fact]
@@ -340,7 +385,6 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
                 created.CandidateName,
                 created.InterviewerName,
                 "unknown-item",
-                created.RemainingSeconds,
                 created.Revision,
                 new Dictionary<string, InterviewAnswer>()));
         Assert.Equal(System.Net.HttpStatusCode.BadRequest, invalidItem.StatusCode);
@@ -428,8 +472,13 @@ public sealed class MutableAuthorization : IKeycloakAuthorization
 public sealed class FakeInterviewRepository(InterviewCatalog catalog) : IInterviewRepository
 {
     private readonly Dictionary<Guid, (string Owner, InterviewDetails Interview)> records = [];
+    private readonly Dictionary<Guid, (int RemainingSeconds, DateTimeOffset? StartedAt)> timers = [];
 
-    public void Reset() => records.Clear();
+    public void Reset()
+    {
+        records.Clear();
+        timers.Clear();
+    }
 
     public Task<IReadOnlyList<InterviewListItem>> ListAsync(
         string ownerId,
@@ -454,7 +503,7 @@ public sealed class FakeInterviewRepository(InterviewCatalog catalog) : IIntervi
         CancellationToken cancellationToken)
     {
         var result = records.TryGetValue(id, out var record) && record.Owner == ownerId
-            ? record.Interview
+            ? ReadWithCurrentTimer(record.Interview)
             : null;
         return Task.FromResult(result);
     }
@@ -473,10 +522,12 @@ public sealed class FakeInterviewRepository(InterviewCatalog catalog) : IIntervi
             catalog.Version,
             catalog.FirstItemId,
             3600,
+            false,
             1,
             new Dictionary<string, InterviewAnswer>(),
             catalog.Snapshot);
         records.Add(interview.Id, (ownerId, interview));
+        timers.Add(interview.Id, (3600, null));
         return Task.FromResult(interview);
     }
 
@@ -501,11 +552,60 @@ public sealed class FakeInterviewRepository(InterviewCatalog catalog) : IIntervi
             CandidateName = request.CandidateName!,
             InterviewerName = request.InterviewerName!,
             ActiveItemId = request.ActiveItemId!,
-            RemainingSeconds = request.RemainingSeconds,
             Revision = record.Interview.Revision + 1,
             Answers = request.Answers!,
         });
         return Task.FromResult(InterviewUpdateResult.Updated);
+    }
+
+    public Task<InterviewTimerState?> SetTimerRunningAsync(
+        Guid id,
+        string ownerId,
+        bool running,
+        CancellationToken cancellationToken)
+    {
+        if (!records.TryGetValue(id, out var record) || record.Owner != ownerId)
+        {
+            return Task.FromResult<InterviewTimerState?>(null);
+        }
+
+        var stored = timers[id];
+        var now = TimeProvider.System.GetUtcNow();
+        var current = InterviewTimer.Calculate(stored.RemainingSeconds, stored.StartedAt, now);
+        var remaining = stored.RemainingSeconds;
+        DateTimeOffset? startedAt = stored.StartedAt;
+        if (startedAt is not null && (!running || !current.TimerRunning))
+        {
+            remaining = current.RemainingSeconds;
+            startedAt = null;
+        }
+        else if (startedAt is null && running && current.RemainingSeconds > 0)
+        {
+            startedAt = now;
+        }
+
+        timers[id] = (remaining, startedAt);
+        var updated = InterviewTimer.Calculate(remaining, startedAt, now);
+        records[id] = (ownerId, record.Interview with
+        {
+            RemainingSeconds = updated.RemainingSeconds,
+            TimerRunning = updated.TimerRunning,
+        });
+        return Task.FromResult<InterviewTimerState?>(updated);
+    }
+
+    private InterviewDetails ReadWithCurrentTimer(InterviewDetails interview)
+    {
+        var stored = timers[interview.Id];
+        var current = InterviewTimer.Calculate(
+            stored.RemainingSeconds,
+            stored.StartedAt,
+            TimeProvider.System.GetUtcNow());
+        return interview with
+        {
+            RemainingSeconds = current.RemainingSeconds,
+            TimerRunning = current.TimerRunning,
+        };
     }
 }
 

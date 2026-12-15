@@ -158,7 +158,25 @@
 .private-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+}
+
+.private-timer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.private-timer.urgent {
+  color: #b42318;
+}
+
+.private-timer button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
 }
 
 .private-interview-layout {
