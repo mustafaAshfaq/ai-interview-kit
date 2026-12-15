@@ -88,6 +88,29 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
     }
 
     [Fact]
+    public async Task SignInRejectsIdentityWithoutSubject()
+    {
+        var options = factory.Services
+            .GetRequiredService<IOptionsMonitor<OpenIdConnectOptions>>()
+            .Get(OpenIdConnectDefaults.AuthenticationScheme);
+        var context = new TokenValidatedContext(
+            new DefaultHttpContext { RequestServices = factory.Services },
+            new AuthenticationScheme(
+                OpenIdConnectDefaults.AuthenticationScheme,
+                OpenIdConnectDefaults.AuthenticationScheme,
+                typeof(OpenIdConnectHandler)),
+            options,
+            new ClaimsPrincipal(new ClaimsIdentity([new Claim("name", "Local User")], "oidc")),
+            new AuthenticationProperties());
+        var authorizationCalls = factory.Authorization.CallCount;
+
+        await options.Events.OnTokenValidated(context);
+
+        Assert.NotNull(context.Result?.Failure);
+        Assert.Equal(authorizationCalls, factory.Authorization.CallCount);
+    }
+
+    [Fact]
     public async Task ProtectedRequestsCheckCurrentAuthorizationAndFailClosed()
     {
         using var client = factory.CreateClient();
@@ -268,9 +291,13 @@ public sealed class LoopbackTestStartupFilter : IStartupFilter
 public sealed class MutableAuthorization : IKeycloakAuthorization
 {
     public AccessCheck Result { get; set; } = AccessCheck.Allowed;
+    public int CallCount { get; private set; }
 
-    public Task<AccessCheck> CheckAsync(string subject, CancellationToken cancellationToken) =>
-        Task.FromResult(Result);
+    public Task<AccessCheck> CheckAsync(string subject, CancellationToken cancellationToken)
+    {
+        CallCount++;
+        return Task.FromResult(Result);
+    }
 }
 
 public sealed class TestAuthenticationHandler(
