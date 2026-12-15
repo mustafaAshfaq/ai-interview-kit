@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace InterviewKit.Bff;
@@ -87,9 +88,9 @@ public static class InterviewOwnershipRepairCommand
         return 0;
     }
 
-    private static bool TryParse(string[] args, out RepairRequest request)
+    private static bool TryParse(string[] args, [NotNullWhen(true)] out RepairRequest? request)
     {
-        request = null!;
+        request = null;
         if (!IsRequested(args))
         {
             return false;
@@ -144,11 +145,11 @@ public static class InterviewOwnershipRepairCommand
             return false;
         }
 
-        request = new RepairRequest(oldSubject!, newSubject!, interviewIds);
+        request = new RepairRequest(oldSubject, newSubject, interviewIds);
         return true;
     }
 
-    private static bool IsValidSubject(string? subject) =>
+    private static bool IsValidSubject([NotNullWhen(true)] string? subject) =>
         !string.IsNullOrWhiteSpace(subject)
         && subject.Length <= 255
         && !subject.Any(character => char.IsControl(character) || char.IsWhiteSpace(character));
