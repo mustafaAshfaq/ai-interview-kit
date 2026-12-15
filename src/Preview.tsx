@@ -175,11 +175,15 @@ function Preview() {
       )
       if (!deleted) return
     } catch (error) {
-      setListError(serverDeleted
-        ? 'The interview was deleted from the server, but its browser recovery draft could not be removed.'
-        : error instanceof Error
-          ? error.message
-          : 'Could not confirm interview deletion. Its browser recovery draft was not changed.')
+      if (serverDeleted) {
+        setListError(
+          'The interview was deleted from the server, but its browser recovery draft could not be removed.',
+        )
+      } else if (error instanceof Error) {
+        setListError(error.message)
+      } else {
+        setListError('Could not confirm interview deletion. Its browser recovery draft was not changed.')
+      }
     } finally {
       setDeletingInterviewId('')
     }
