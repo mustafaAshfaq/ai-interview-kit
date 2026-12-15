@@ -211,6 +211,7 @@ public interface IInterviewRepository
 {
     Task<IReadOnlyList<InterviewListItem>> ListAsync(string ownerId, CancellationToken cancellationToken);
     Task<InterviewDetails?> GetAsync(Guid id, string ownerId, CancellationToken cancellationToken);
+    Task<bool> DeleteAsync(Guid id, string ownerId, CancellationToken cancellationToken);
     Task<InterviewDetails> CreateAsync(
         string ownerId,
         string candidateName,
@@ -370,6 +371,21 @@ public sealed class PostgresInterviewRepository(
         }
 
         return interview with { Answers = answers };
+    }
+
+    public async Task<bool> DeleteAsync(
+        Guid id,
+        string ownerId,
+        CancellationToken cancellationToken)
+    {
+        await EnsureInitializedAsync(cancellationToken);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "DELETE FROM interviews WHERE id = @id AND owner_id = @owner_id",
+            connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("owner_id", ownerId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     public async Task<InterviewDetails> CreateAsync(

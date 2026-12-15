@@ -222,6 +222,13 @@
   list-style: none;
 }
 
+.private-interview-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+
 .private-interview-list a {
   display: grid;
   gap: 5px;

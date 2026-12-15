@@ -12,8 +12,10 @@ import {
   buildInterviewConflictFields,
   resolveInterviewConflict,
 } from '../src/privateInterviewConflict.mjs'
+import { deletePrivateInterviewSafely } from '../src/privateInterviewDeletion.mjs'
 
 const privateInterview = await readFile(new URL('../src/PrivateInterview.tsx', import.meta.url), 'utf8')
+const preview = await readFile(new URL('../src/Preview.tsx', import.meta.url), 'utf8')
 
 function createStorage() {
   const values = new Map()
@@ -103,6 +105,64 @@ test('recovery export contains the user-triggered unsaved snapshot', () => {
   assert.deepEqual(exported.draft, draft)
 })
 
+test('cancelling deletion leaves the server and current-browser recovery draft untouched', async () => {
+  const browserStorage = createStorage()
+  writePrivateInterviewDraft(browserStorage, draft)
+  let serverDeleteCalls = 0
+
+  const deleted = await deletePrivateInterviewSafely(
+    browserStorage,
+    draft.ownerKey,
+    draft.interviewId,
+    () => false,
+    async () => { serverDeleteCalls++ },
+  )
+
+  assert.equal(deleted, false)
+  assert.equal(serverDeleteCalls, 0)
+  assert.ok(readPrivateInterviewDraft(browserStorage, draft.ownerKey, draft.interviewId))
+})
+
+test('failed server deletion preserves the current-browser recovery draft', async () => {
+  const browserStorage = createStorage()
+  writePrivateInterviewDraft(browserStorage, draft)
+
+  await assert.rejects(
+    deletePrivateInterviewSafely(
+      browserStorage,
+      draft.ownerKey,
+      draft.interviewId,
+      () => true,
+      async () => { throw new Error('server unavailable') },
+    ),
+    /server unavailable/,
+  )
+
+  assert.ok(readPrivateInterviewDraft(browserStorage, draft.ownerKey, draft.interviewId))
+})
+
+test('successful deletion clears only the matching draft in the current browser', async () => {
+  const browserStorage = createStorage()
+  const otherBrowserStorage = createStorage()
+  const otherOwnerDraft = { ...draft, ownerKey: 'owner/two' }
+  writePrivateInterviewDraft(browserStorage, draft)
+  writePrivateInterviewDraft(browserStorage, otherOwnerDraft)
+  writePrivateInterviewDraft(otherBrowserStorage, draft)
+
+  const deleted = await deletePrivateInterviewSafely(
+    browserStorage,
+    draft.ownerKey,
+    draft.interviewId,
+    () => true,
+    async () => {},
+  )
+
+  assert.equal(deleted, true)
+  assert.equal(readPrivateInterviewDraft(browserStorage, draft.ownerKey, draft.interviewId), null)
+  assert.ok(readPrivateInterviewDraft(browserStorage, otherOwnerDraft.ownerKey, otherOwnerDraft.interviewId))
+  assert.ok(readPrivateInterviewDraft(otherBrowserStorage, draft.ownerKey, draft.interviewId))
+})
+
 test('private interview gates draft recovery by authenticated owner and requires explicit conflict and sign-out choices', () => {
   assert.match(privateInterview, /fetch\('\/bff\/me'/)
   assert.match(privateInterview, /readPrivateInterviewDraft\(localStorage, identity\.ownerKey, interviewId\)/)
@@ -123,6 +183,18 @@ test('private interview gates draft recovery by authenticated owner and requires
   assert.match(privateInterview, /stored unencrypted in this browser profile/)
   assert.match(privateInterview, /session expiry does not delete the draft/)
   assert.doesNotMatch(privateInterview, /localStorage\.removeItem/)
+})
+
+test('a stale draft cannot recreate a deleted interview, and the preview warns about off-device copies', () => {
+  const serverLookup = privateInterview.indexOf('const response = await fetch(`/bff/interviews/${interviewId}`')
+  const draftLookup = privateInterview.indexOf('readPrivateInterviewDraft(localStorage, identity.ownerKey, interviewId)')
+
+  assert.ok(serverLookup >= 0 && draftLookup > serverLookup)
+  assert.match(privateInterview, /response\.status === 404[\s\S]*This interview is unavailable/)
+  assert.match(preview, /window\.confirm\(/)
+  assert.match(preview, /Starting one will not change your browser interview/)
+  assert.match(preview, /drafts on other devices and downloaded recovery exports cannot be removed/)
+  assert.match(preview, /method: 'DELETE'/)
 })
 
 test('conflicts compare independently edited fields and resolve each selection against latest server data', () => {

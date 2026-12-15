@@ -8,6 +8,7 @@ import {
   LEGACY_STORAGE_KEY,
   parseLegacyInterview,
 } from './legacyInterviewImport.mjs'
+import { deletePrivateInterviewSafely } from './privateInterviewDeletion.mjs'
 import './preview.css'
 
 type PreviewUser = { name: string; ownerKey: string }
@@ -35,6 +36,7 @@ function Preview() {
   const [candidateName, setCandidateName] = useState('')
   const [interviewerName, setInterviewerName] = useState('')
   const [creating, setCreating] = useState(false)
+  const [deletingInterviewId, setDeletingInterviewId] = useState('')
 
   const returnUrl = `${window.location.origin}${window.location.pathname}`
 
@@ -139,6 +141,50 @@ function Preview() {
     }
   }
 
+  async function deleteInterview(interview: InterviewSummary) {
+    if (!user || deletingInterviewId) return
+    setDeletingInterviewId(interview.id)
+    setListError('')
+    let serverDeleted = false
+    try {
+      const deleted = await deletePrivateInterviewSafely(
+        localStorage,
+        user.ownerKey,
+        interview.id,
+        () => window.confirm(
+          `Permanently delete the interview for ${interview.candidateName}? `
+          + 'This cannot be undone. This browser draft will also be deleted, but drafts on other devices and downloaded recovery exports cannot be removed.',
+        ),
+        async () => {
+          const csrf = await fetch('/bff/csrf', { credentials: 'same-origin', cache: 'no-store' })
+          if (!csrf.ok) throw new Error('Could not prepare a secure deletion request.')
+          const { requestToken } = await csrf.json() as { requestToken: string }
+          const response = await fetch(`/bff/interviews/${interview.id}`, {
+            method: 'DELETE',
+            credentials: 'same-origin',
+            headers: { 'X-CSRF-TOKEN': requestToken },
+          })
+          if (!response.ok) {
+            throw new Error(response.status === 404
+              ? 'This interview is unavailable. Its browser recovery draft was not changed.'
+              : 'Could not delete the interview. Its browser recovery draft was not changed.')
+          }
+          serverDeleted = true
+          setInterviews((current) => current.filter((item) => item.id !== interview.id))
+        },
+      )
+      if (!deleted) return
+    } catch (error) {
+      setListError(serverDeleted
+        ? 'The interview was deleted from the server, but its browser recovery draft could not be removed.'
+        : error instanceof Error
+          ? error.message
+          : 'Could not confirm interview deletion. Its browser recovery draft was not changed.')
+    } finally {
+      setDeletingInterviewId('')
+    }
+  }
+
   return (
     <main className="preview-shell">
       <header className="preview-header">
@@ -214,14 +260,24 @@ function Preview() {
               <ul className="private-interview-list">
                 {interviews.map((interview) => (
                   <li key={interview.id}>
-                    <a href={`/preview/interview/${interview.id}`}>
-                      <strong>{interview.candidateName}</strong>
-                      <span>
-                        {interview.interviewerName ? ` · ${interview.interviewerName}` : ''}
-                        {' · '}{new Date(interview.startedAt).toLocaleString()}
-                        {' · '}Template {interview.templateVersion}
-                      </span>
-                    </a>
+                    <div className="private-interview-row">
+                      <a href={`/preview/interview/${interview.id}`}>
+                        <strong>{interview.candidateName}</strong>
+                        <span>
+                          {interview.interviewerName ? ` · ${interview.interviewerName}` : ''}
+                          {' · '}{new Date(interview.startedAt).toLocaleString()}
+                          {' · '}Template {interview.templateVersion}
+                        </span>
+                      </a>
+                      <button
+                        type="button"
+                        className="preview-secondary"
+                        disabled={Boolean(deletingInterviewId)}
+                        onClick={() => void deleteInterview(interview)}
+                      >
+                        {deletingInterviewId === interview.id ? 'Deleting…' : 'Delete…'}
+                      </button>
+                    </div>
                   </li>
                 ))}
               </ul>

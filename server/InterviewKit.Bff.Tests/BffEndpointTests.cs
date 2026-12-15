@@ -467,6 +467,51 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
     }
 
     [Fact]
+    public async Task PrivateInterviewDeletionRequiresCsrfAndOnlyDeletesTheOwnersSelectedInterview()
+    {
+        using var deletionFactory = new BffApplicationFactory();
+        using var owner = deletionFactory.CreateClient();
+        owner.DefaultRequestHeaders.Add("X-CSRF-TOKEN", await GetRequestToken(owner));
+        var selectedResponse = await owner.PostAsJsonAsync(
+            "/bff/interviews",
+            new CreateInterviewRequest("Selected Candidate", ""));
+        var selected = await selectedResponse.Content.ReadFromJsonAsync<InterviewDetails>();
+        var survivorResponse = await owner.PostAsJsonAsync(
+            "/bff/interviews",
+            new CreateInterviewRequest("Surviving Candidate", ""));
+        var survivor = await survivorResponse.Content.ReadFromJsonAsync<InterviewDetails>();
+        Assert.NotNull(selected);
+        Assert.NotNull(survivor);
+        Assert.Equal(2, (await owner.GetFromJsonAsync<InterviewListItem[]>("/bff/interviews"))!.Length);
+
+        using var withoutCsrf = deletionFactory.CreateClient();
+        Assert.Equal(
+            System.Net.HttpStatusCode.BadRequest,
+            (await withoutCsrf.DeleteAsync($"/bff/interviews/{selected.Id}")).StatusCode);
+
+        using var otherOwner = deletionFactory.CreateClient();
+        otherOwner.DefaultRequestHeaders.Add("X-Test-Subject", "user-2");
+        otherOwner.DefaultRequestHeaders.Add("X-CSRF-TOKEN", await GetRequestToken(otherOwner));
+        Assert.Equal(
+            System.Net.HttpStatusCode.NotFound,
+            (await otherOwner.DeleteAsync($"/bff/interviews/{selected.Id}")).StatusCode);
+        Assert.Equal(
+            System.Net.HttpStatusCode.NotFound,
+            (await otherOwner.GetAsync($"/bff/interviews/{selected.Id}")).StatusCode);
+
+        Assert.Equal(
+            System.Net.HttpStatusCode.NoContent,
+            (await owner.DeleteAsync($"/bff/interviews/{selected.Id}")).StatusCode);
+        Assert.Equal(
+            System.Net.HttpStatusCode.NotFound,
+            (await owner.GetAsync($"/bff/interviews/{selected.Id}")).StatusCode);
+        Assert.Equal(
+            [survivor.Id],
+            (await owner.GetFromJsonAsync<InterviewListItem[]>("/bff/interviews"))!
+                .Select(interview => interview.Id));
+    }
+
+    [Fact]
     public async Task PrivateInterviewWritesRequireCsrfAndRejectUnknownItems()
     {
         factory.Interviews.Reset();
@@ -781,6 +826,21 @@ public sealed class FakeInterviewRepository(InterviewCatalog catalog) : IIntervi
             ? ReadWithCurrentTimer(record.Interview)
             : null;
         return Task.FromResult(result);
+    }
+
+    public Task<bool> DeleteAsync(
+        Guid id,
+        string ownerId,
+        CancellationToken cancellationToken)
+    {
+        if (!records.TryGetValue(id, out var record) || record.Owner != ownerId)
+        {
+            return Task.FromResult(false);
+        }
+
+        records.Remove(id);
+        timers.Remove(id);
+        return Task.FromResult(true);
     }
 
     public Task<InterviewDetails> CreateAsync(

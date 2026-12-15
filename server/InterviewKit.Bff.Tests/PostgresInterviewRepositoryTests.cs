@@ -333,6 +333,31 @@ public sealed class PostgresInterviewRepositoryTests
             var expired = await afterRestart.GetAsync(interview.Id, "owner-1", default);
             Assert.Equal(0, expired?.RemainingSeconds);
             Assert.False(expired?.TimerRunning);
+
+            var deletionTarget = await afterRestart.CreateAsync(
+                "owner-1",
+                "Delete candidate",
+                "Interviewer",
+                default);
+            Assert.Equal(
+                InterviewUpdateResult.Updated,
+                await afterRestart.UpdateAsync(
+                    deletionTarget.Id,
+                    "owner-1",
+                    new SaveInterviewRequest(
+                        deletionTarget.CandidateName,
+                        deletionTarget.InterviewerName,
+                        deletionTarget.ActiveItemId,
+                        deletionTarget.Revision,
+                        new Dictionary<string, InterviewAnswer>
+                        {
+                            [deletionTarget.ActiveItemId] = new("Delete with interview", 3),
+                        }),
+                    default));
+            Assert.False(await afterRestart.DeleteAsync(deletionTarget.Id, "owner-2", default));
+            Assert.NotNull(await afterRestart.GetAsync(deletionTarget.Id, "owner-1", default));
+            Assert.True(await afterRestart.DeleteAsync(deletionTarget.Id, "owner-1", default));
+            Assert.Null(await afterRestart.GetAsync(deletionTarget.Id, "owner-1", default));
         }
         finally
         {

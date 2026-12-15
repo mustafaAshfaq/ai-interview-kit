@@ -360,6 +360,29 @@ app.MapGet("/bff/interviews/{id:guid}", async (
     return interview is null ? Results.NotFound() : Results.Ok(interview);
 }).RequireAuthorization("CurrentAuthorizedUser");
 
+app.MapDelete("/bff/interviews/{id:guid}", async (
+    Guid id,
+    HttpContext context,
+    IAntiforgery antiforgery,
+    IInterviewRepository interviews,
+    CancellationToken cancellationToken) =>
+{
+    if (!await HasValidCsrfToken(context, antiforgery))
+    {
+        return Results.BadRequest(new { error = "A valid CSRF token is required." });
+    }
+
+    var ownerId = GetOwnerId(context.User);
+    if (ownerId is null)
+    {
+        return Results.Unauthorized();
+    }
+
+    return await interviews.DeleteAsync(id, ownerId, cancellationToken)
+        ? Results.NoContent()
+        : Results.NotFound();
+}).RequireAuthorization("CurrentAuthorizedUser");
+
 app.MapPost("/bff/interviews/{id:guid}/timer", async (
     Guid id,
     HttpContext context,
