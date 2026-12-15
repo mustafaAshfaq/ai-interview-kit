@@ -44,6 +44,17 @@ public sealed class KeycloakAuthorizationTests
         Assert.Equal(AccessCheck.Unavailable, result);
     }
 
+    [Fact]
+    public async Task FailsClosedWhenKeycloakRejectsAdminTokenRequest()
+    {
+        var service = CreateService((_, _) => Task.FromResult(
+            Json(HttpStatusCode.ServiceUnavailable, """{"error":"temporarily_unavailable"}""")));
+
+        var result = await service.CheckAsync("user-1", CancellationToken.None);
+
+        Assert.Equal(AccessCheck.Unavailable, result);
+    }
+
     private static KeycloakAuthorization CreateService(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
     {
