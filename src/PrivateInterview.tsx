@@ -7,6 +7,11 @@ import {
   writePrivateInterviewDraft,
 } from './privateInterviewDraft.mjs'
 import type { PrivateInterviewDraft } from './privateInterviewDraft.mjs'
+import {
+  buildInterviewConflictFields,
+  resolveInterviewConflict,
+} from './privateInterviewConflict.mjs'
+import type { ConflictChoice } from './privateInterviewConflict.mjs'
 import './preview.css'
 
 interface Answer {
@@ -54,12 +59,19 @@ function applyDraft(interview: Interview, draft: PrivateInterviewDraft, revision
   }
 }
 
+function formatConflictValue(value: string | number | null): string {
+  if (value === null) return 'Not set'
+  if (typeof value === 'string' && value.length === 0) return 'Empty'
+  return String(value)
+}
+
 function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
   const [interview, setInterview] = useState<Interview | null>(null)
   const interviewRef = useRef<Interview | null>(null)
   const [ownerKey, setOwnerKey] = useState('')
   const [recoveryDraft, setRecoveryDraft] = useState<PrivateInterviewDraft | null>(null)
   const [conflict, setConflict] = useState<InterviewConflict | null>(null)
+  const [conflictChoices, setConflictChoices] = useState<Record<string, ConflictChoice>>({})
   const [storageError, setStorageError] = useState('')
   const [loadError, setLoadError] = useState('')
   const [saveError, setSaveError] = useState('')
@@ -145,6 +157,10 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
   const activeIndex = items.findIndex((item) => item.id === interview?.activeItemId)
   const activeItem = items[Math.max(activeIndex, 0)]
   const answers = interview?.answers ?? {}
+  const conflictFields = useMemo(
+    () => conflict ? buildInterviewConflictFields(conflict.server, conflict.draft) : [],
+    [conflict],
+  )
 
   const toDraft = useCallback((snapshot: Interview): PrivateInterviewDraft => ({
     ownerKey,
@@ -228,6 +244,22 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
         }),
       })
       if (response.status === 409) {
+        const identityResponse = await fetch('/bff/me', {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        })
+        const currentIdentity = identityResponse.ok
+          ? await identityResponse.json() as { ownerKey: string }
+          : null
+        if (!currentIdentity?.ownerKey || currentIdentity.ownerKey !== ownerKey) {
+          setConflict(null)
+          setInterview(null)
+          interviewRef.current = null
+          setRecoveryDraft(null)
+          setOwnerKey('')
+          setLoadError('Your sign-in changed or could not be verified. This interview is hidden.')
+          throw new Error('Your sign-in could not be verified. Your local recovery draft remains on this device.')
+        }
         const latestResponse = await fetch(`/bff/interviews/${interviewId}`, {
           credentials: 'same-origin',
           cache: 'no-store',
@@ -245,6 +277,7 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
             : 'The local recovery record could not be compared.')
           draft = toDraft(next)
         }
+        setConflictChoices({})
         setConflict({ server: latest, draft })
         setRecoveryDraft(draft)
         throw new Error('This interview changed elsewhere. Compare both versions and choose which one to keep.')
@@ -345,6 +378,7 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
   function recoverDraft() {
     if (!interview || !recoveryDraft) return
     if (recoveryDraft.revision !== interview.revision) {
+      setConflictChoices({})
       setConflict({ server: interview, draft: recoveryDraft })
       setSaveError('The server has newer edits. Compare both versions before choosing one.')
       return
@@ -357,9 +391,14 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
     setDirty(true)
   }
 
-  async function keepLocalDraft() {
+  async function saveConflictResolution() {
     if (!conflict) return
-    const next = applyDraft(conflict.server, conflict.draft, conflict.server.revision)
+    const mergedDraft = resolveInterviewConflict(
+      conflict.server,
+      conflict.draft,
+      conflictChoices,
+    )
+    const next = applyDraft(conflict.server, mergedDraft, conflict.server.revision)
     const anchor = performance.now()
     setTimerAnchor(anchor)
     setTimerClock(anchor)
@@ -564,27 +603,48 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
           <h2 id="private-conflict-heading">Resolve conflicting interview versions</h2>
           <p>
             Your draft is based on revision {conflict.draft.revision}; the server is at
-            {' '}revision {conflict.server.revision}. Compare the evidence below. Nothing will
-            be overwritten until you choose.
+            {' '}revision {conflict.server.revision}. Choose which version to keep for each
+            changed value. Nothing will be saved until you confirm the resolution.
           </p>
-          <details open>
-            <summary>Local draft · {conflict.draft.candidateName}</summary>
-            <p>
-              Interviewer: {conflict.draft.interviewerName || 'Not recorded'} ·
-              {' '}Active item: {conflict.draft.activeItemId}
-            </p>
-            <pre>{JSON.stringify(conflict.draft.answers, null, 2)}</pre>
-          </details>
-          <details>
-            <summary>Server version · {conflict.server.candidateName}</summary>
-            <p>
-              Interviewer: {conflict.server.interviewerName || 'Not recorded'} ·
-              {' '}Active item: {conflict.server.activeItemId}
-            </p>
-            <pre>{JSON.stringify(conflict.server.answers, null, 2)}</pre>
-          </details>
-          <button type="button" className="preview-secondary" onClick={() => void keepLocalDraft()} disabled={saving}>
-            Replace server with local draft
+          {conflictFields.length === 0
+            ? <p>The saved values already match your draft. Confirm to save against the latest revision.</p>
+            : conflictFields.map((field) => {
+              const [, itemId, answerField] = field.key.split(':')
+              const item = itemId ? items.find((candidate) => candidate.id === itemId) : undefined
+              const label = item ? `${item.title} — ${answerField}` : field.label
+              return (
+                <fieldset className="private-conflict-field" key={field.key}>
+                  <legend>{label}</legend>
+                  <label>
+                    <input
+                      type="radio"
+                      name={`conflict-${field.key}`}
+                      checked={conflictChoices[field.key] === 'server'}
+                      onChange={() => setConflictChoices((choices) => ({ ...choices, [field.key]: 'server' }))}
+                      disabled={saving}
+                    />
+                    Saved: <output>{formatConflictValue(field.serverValue)}</output>
+                  </label>
+                  <label>
+                    <input
+                      type="radio"
+                      name={`conflict-${field.key}`}
+                      checked={conflictChoices[field.key] === 'draft'}
+                      onChange={() => setConflictChoices((choices) => ({ ...choices, [field.key]: 'draft' }))}
+                      disabled={saving}
+                    />
+                    Draft: <output>{formatConflictValue(field.draftValue)}</output>
+                  </label>
+                </fieldset>
+              )
+            })}
+          <button
+            type="button"
+            className="preview-secondary"
+            onClick={() => void saveConflictResolution()}
+            disabled={saving || !conflictFields.every((field) => conflictChoices[field.key])}
+          >
+            Save selected resolution
           </button>
           <button type="button" className="preview-secondary" onClick={keepServerVersion} disabled={saving}>
             Use server version and discard draft

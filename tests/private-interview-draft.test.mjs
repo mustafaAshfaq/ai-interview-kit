@@ -8,6 +8,10 @@ import {
   readPrivateInterviewDraft,
   writePrivateInterviewDraft,
 } from '../src/privateInterviewDraft.mjs'
+import {
+  buildInterviewConflictFields,
+  resolveInterviewConflict,
+} from '../src/privateInterviewConflict.mjs'
 
 const privateInterview = await readFile(new URL('../src/PrivateInterview.tsx', import.meta.url), 'utf8')
 
@@ -106,7 +110,12 @@ test('private interview gates draft recovery by authenticated owner and requires
   assert.match(privateInterview, /response\.status === 409/)
   assert.match(privateInterview, /Your recovery draft remains on this device/)
   assert.match(privateInterview, /if \(changeCounter\.current === savedCounter\)/)
-  assert.match(privateInterview, /Replace server with local draft/)
+  assert.match(privateInterview, /Save selected resolution/)
+  assert.match(privateInterview, /buildInterviewConflictFields\(conflict\.server, conflict\.draft\)/)
+  assert.match(privateInterview, /resolveInterviewConflict\(/)
+  assert.match(privateInterview, /currentIdentity\.ownerKey !== ownerKey/)
+  assert.match(privateInterview, /Your local recovery draft remains on this device/)
+  assert.match(privateInterview, /latestResponse = await fetch\(`\/bff\/interviews\/\$\{interviewId\}`/)
   assert.match(privateInterview, /Use server version and discard draft/)
   assert.match(privateInterview, /Save and sign out/)
   assert.match(privateInterview, /Export recovery copy and sign out/)
@@ -114,4 +123,56 @@ test('private interview gates draft recovery by authenticated owner and requires
   assert.match(privateInterview, /stored unencrypted in this browser profile/)
   assert.match(privateInterview, /session expiry does not delete the draft/)
   assert.doesNotMatch(privateInterview, /localStorage\.removeItem/)
+})
+
+test('conflicts compare independently edited fields and resolve each selection against latest server data', () => {
+  const server = {
+    candidateName: 'Server candidate',
+    interviewerName: 'Server interviewer',
+    activeItemId: 'question-2',
+    answers: {
+      'question-1': { notes: 'Server notes', score: 2 },
+    },
+  }
+  const local = {
+    ...draft,
+    candidateName: 'Local candidate',
+    interviewerName: 'Local interviewer',
+    activeItemId: 'question-1',
+    answers: {
+      'question-1': { notes: 'Local notes', score: 5 },
+    },
+  }
+  const fields = buildInterviewConflictFields(server, local)
+
+  assert.deepEqual(fields.map(({ key }) => key), [
+    'candidateName',
+    'interviewerName',
+    'activeItemId',
+    'answer:question-1:notes',
+    'answer:question-1:score',
+  ])
+  const resolved = resolveInterviewConflict(server, local, {
+    candidateName: 'draft',
+    interviewerName: 'server',
+    activeItemId: 'server',
+    'answer:question-1:notes': 'draft',
+    'answer:question-1:score': 'server',
+  })
+
+  assert.equal(resolved.candidateName, 'Local candidate')
+  assert.equal(resolved.interviewerName, 'Server interviewer')
+  assert.equal(resolved.activeItemId, 'question-2')
+  assert.deepEqual(resolved.answers['question-1'], { notes: 'Local notes', score: 2 })
+})
+
+test('conflict resolution requires a choice for every changed field', () => {
+  assert.throws(
+    () => resolveInterviewConflict(
+      { ...draft, candidateName: 'Server candidate' },
+      draft,
+      {},
+    ),
+    /explicit choice/,
+  )
 })

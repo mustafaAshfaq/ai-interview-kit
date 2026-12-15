@@ -384,6 +384,30 @@
   border: 1px solid var(--mist);
 }
 
+.private-conflict-field {
+  margin: 12px 0;
+  padding: 12px;
+  background: #fff;
+  border: 1px solid var(--mist);
+}
+
+.private-conflict-field legend {
+  font-weight: 700;
+}
+
+.private-conflict-field label {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: start;
+  gap: 8px;
+  padding: 6px 0;
+}
+
+.private-conflict-field output {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .private-recovery summary {
   cursor: pointer;
   font-weight: 700;

@@ -334,6 +334,92 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
     }
 
     [Fact]
+    public async Task ConcurrentEditsCanBeResolvedWithoutAllowingAnotherOwnerToReadOrWriteThem()
+    {
+        factory.Interviews.Reset();
+        using var owner = factory.CreateClient();
+        owner.DefaultRequestHeaders.Add("X-CSRF-TOKEN", await GetRequestToken(owner));
+        var createdResponse = await owner.PostAsJsonAsync(
+            "/bff/interviews",
+            new CreateInterviewRequest("Candidate", "Interviewer"));
+        var created = await createdResponse.Content.ReadFromJsonAsync<InterviewDetails>();
+        Assert.NotNull(created);
+
+        var firstEditor = new SaveInterviewRequest(
+            "Server candidate",
+            created.InterviewerName,
+            created.ActiveItemId,
+            created.Revision,
+            new Dictionary<string, InterviewAnswer>
+            {
+                [created.ActiveItemId] = new("Saved evidence", 4),
+            });
+        var secondEditor = firstEditor with
+        {
+            CandidateName = "Draft candidate",
+            Answers = new Dictionary<string, InterviewAnswer>
+            {
+                [created.ActiveItemId] = new("Unsaved evidence", 2),
+            },
+        };
+        var interviewUrl = $"/bff/interviews/{created.Id}";
+
+        Assert.Equal(
+            System.Net.HttpStatusCode.NoContent,
+            (await owner.PutAsJsonAsync(interviewUrl, firstEditor)).StatusCode);
+        Assert.Equal(
+            System.Net.HttpStatusCode.Conflict,
+            (await owner.PutAsJsonAsync(interviewUrl, secondEditor)).StatusCode);
+
+        var latest = await owner.GetFromJsonAsync<InterviewDetails>(interviewUrl);
+        Assert.NotNull(latest);
+        Assert.Equal("Server candidate", latest.CandidateName);
+        Assert.Equal("Saved evidence", latest.Answers[created.ActiveItemId].Notes);
+
+        var resolution = new SaveInterviewRequest(
+            latest.CandidateName,
+            latest.InterviewerName,
+            latest.ActiveItemId,
+            latest.Revision,
+            new Dictionary<string, InterviewAnswer>
+            {
+                [created.ActiveItemId] = new("Unsaved evidence", 4),
+            });
+        Assert.Equal(
+            System.Net.HttpStatusCode.NoContent,
+            (await owner.PutAsJsonAsync(interviewUrl, resolution)).StatusCode);
+        Assert.Equal(
+            System.Net.HttpStatusCode.Conflict,
+            (await owner.PutAsJsonAsync(interviewUrl, resolution)).StatusCode);
+
+        var invalidResolution = resolution with
+        {
+            ExpectedRevision = resolution.ExpectedRevision + 1,
+            Answers = new Dictionary<string, InterviewAnswer>
+            {
+                [created.ActiveItemId] = new("Invalid resolution", 6),
+            },
+        };
+        Assert.Equal(
+            System.Net.HttpStatusCode.BadRequest,
+            (await owner.PutAsJsonAsync(interviewUrl, invalidResolution)).StatusCode);
+        var preserved = await owner.GetFromJsonAsync<InterviewDetails>(interviewUrl);
+        Assert.Equal("Server candidate", preserved?.CandidateName);
+        Assert.Equal("Unsaved evidence", preserved?.Answers[created.ActiveItemId].Notes);
+        Assert.Equal(4, preserved?.Answers[created.ActiveItemId].Score);
+
+        using var otherOwner = factory.CreateClient();
+        otherOwner.DefaultRequestHeaders.Add("X-Test-Subject", "user-2");
+        otherOwner.DefaultRequestHeaders.Add("X-CSRF-TOKEN", await GetRequestToken(otherOwner));
+        Assert.Equal(
+            System.Net.HttpStatusCode.NotFound,
+            (await otherOwner.GetAsync(interviewUrl)).StatusCode);
+        Assert.Equal(
+            System.Net.HttpStatusCode.NotFound,
+            (await otherOwner.PutAsJsonAsync(interviewUrl, resolution)).StatusCode);
+    }
+
+    [Fact]
     public async Task PrivateInterviewTimerActionsRequireCsrfAndAreOwnerScoped()
     {
         factory.Interviews.Reset();
