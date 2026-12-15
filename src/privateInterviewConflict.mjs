@@ -1,8 +1,3 @@
-function answerValue(answers, itemId, field) {
-  const answer = answers[itemId]
-  return field === 'notes' ? answer?.notes ?? '' : answer?.score ?? null
-}
-
 function addField(fields, key, label, serverValue, draftValue) {
   if (serverValue !== draftValue) {
     fields.push({ key, label, serverValue, draftValue })
@@ -17,19 +12,21 @@ export function buildInterviewConflictFields(server, draft) {
 
   const itemIds = new Set([...Object.keys(server.answers), ...Object.keys(draft.answers)])
   for (const itemId of [...itemIds].sort()) {
+    const serverAnswer = server.answers[itemId]
+    const draftAnswer = draft.answers[itemId]
     addField(
       fields,
       `answer:${itemId}:notes`,
       `${itemId} — notes`,
-      answerValue(server.answers, itemId, 'notes'),
-      answerValue(draft.answers, itemId, 'notes'),
+      serverAnswer?.notes ?? '',
+      draftAnswer?.notes ?? '',
     )
     addField(
       fields,
       `answer:${itemId}:score`,
       `${itemId} — score`,
-      answerValue(server.answers, itemId, 'score'),
-      answerValue(draft.answers, itemId, 'score'),
+      serverAnswer?.score ?? null,
+      draftAnswer?.score ?? null,
     )
   }
 
@@ -60,8 +57,8 @@ export function resolveInterviewConflict(server, draft, choices) {
     }
 
     const [, itemId, answerField] = field.key.split(':')
-    const current = answers[itemId] ?? { notes: '', score: null }
-    answers[itemId] = { ...current, [answerField]: value }
+    const currentAnswer = answers[itemId] ?? { notes: '', score: null }
+    answers[itemId] = { ...currentAnswer, [answerField]: value }
   }
 
   return resolved
