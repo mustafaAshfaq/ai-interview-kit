@@ -172,17 +172,14 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
       return { section, average: scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : undefined }
     })
     .filter((entry) => entry.average !== undefined && entry.average < 3)
-  const recommendation = completion < 70
-    ? 'Incomplete evidence'
-    : criticalSections.length
-      ? 'No hire'
-      : weightedAverage >= 4.2
-        ? 'Strong hire'
-        : weightedAverage >= 3.5
-          ? 'Hire'
-          : weightedAverage >= 3
-            ? 'Mixed / debrief'
-            : 'No hire'
+  const recommendation = (() => {
+    if (completion < 70) return 'Incomplete evidence'
+    if (criticalSections.length) return 'No hire'
+    if (weightedAverage >= 4.2) return 'Strong hire'
+    if (weightedAverage >= 3.5) return 'Hire'
+    if (weightedAverage >= 3) return 'Mixed / debrief'
+    return 'No hire'
+  })()
 
   return (
     <main className="preview-shell private-interview">
