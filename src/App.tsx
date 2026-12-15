@@ -6,8 +6,13 @@ import {
   type InterviewItem,
   type Score,
 } from './interviewData'
+import {
+  calculateLegacyTimerPreview,
+  downloadRecoveryExport,
+  LEGACY_STORAGE_KEY,
+  parseLegacyInterview,
+} from './legacyInterviewImport.mjs'
 
-const STORAGE_KEY = 'senior-dotnet-interview-kit:v1'
 const TOTAL_SECONDS = 60 * 60
 
 interface AnswerState {
@@ -28,6 +33,7 @@ interface SessionState {
 }
 
 const allItems = interviewSections.flatMap((section) => section.items)
+const knownItemIds = new Set(allItems.map((item) => item.id))
 const requiredItems = allItems.filter(
   (item) => !item.optional && item.kind !== 'decision',
 )
@@ -41,29 +47,6 @@ function createInitialSession(): SessionState {
     answers: {},
     remainingSeconds: TOTAL_SECONDS,
     timerRunning: false,
-  }
-}
-
-function loadSession(): SessionState {
-  const saved = localStorage.getItem(STORAGE_KEY)
-  if (!saved) return createInitialSession()
-
-  try {
-    const parsed = JSON.parse(saved) as SessionState
-    if (parsed.version !== 1) return createInitialSession()
-
-    if (parsed.timerRunning && parsed.lastTickAt) {
-      const elapsed = Math.floor((Date.now() - parsed.lastTickAt) / 1000)
-      parsed.remainingSeconds = Math.max(0, parsed.remainingSeconds - elapsed)
-      parsed.timerRunning = parsed.remainingSeconds > 0
-      parsed.lastTickAt = Date.now()
-    }
-
-    return parsed
-  } catch (error) {
-    console.error('Could not restore the saved interview session.', error)
-    localStorage.removeItem(STORAGE_KEY)
-    return createInitialSession()
   }
 }
 
@@ -151,11 +134,50 @@ function EvidenceGuide({ item }: { item: InterviewItem }) {
 }
 
 function App() {
-  const [session, setSession] = useState<SessionState>(loadSession)
+  const [restore] = useState(() => {
+    let raw: string | null
+    try {
+      raw = localStorage.getItem(LEGACY_STORAGE_KEY)
+    } catch {
+      return {
+        session: createInitialSession(),
+        raw: null,
+        error: 'Browser storage is unavailable. The saved interview was not changed.',
+      }
+    }
+
+    if (raw === null) {
+      return { session: createInitialSession(), raw, error: '' }
+    }
+
+    const parsed = parseLegacyInterview(raw, knownItemIds)
+    if (parsed.kind !== 'valid') {
+      return { session: createInitialSession(), raw, error: parsed.error }
+    }
+
+    const timer = calculateLegacyTimerPreview(parsed.session, Date.now())
+    if (timer.requiresCorrection) {
+      return {
+        session: createInitialSession(),
+        raw,
+        error: 'The running interview timer has a missing, invalid, or future timestamp. Review a corrected remaining time in the authenticated import preview.',
+      }
+    }
+
+    const session: SessionState = {
+      ...parsed.session,
+      remainingSeconds: timer.remainingSeconds ?? parsed.session.remainingSeconds,
+      timerRunning: parsed.session.timerRunning && (timer.remainingSeconds ?? 0) > 0,
+      lastTickAt: parsed.session.timerRunning ? Date.now() : undefined,
+    }
+    return { session, raw, error: '' }
+  })
+  const [session, setSession] = useState<SessionState>(restore.session)
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(session))
-  }, [session])
+    if (restore.error) return
+    localStorage.setItem(LEGACY_STORAGE_KEY, JSON.stringify(session))
+  }, [session, restore.error])
 
   useEffect(() => {
     if (!session.timerRunning) return
@@ -224,6 +246,32 @@ function App() {
     return { label: 'No hire', tone: 'negative' }
   })()
 
+  if (restore.error) {
+    return (
+      <main className="setup-shell">
+        <section className="setup-panel">
+          <div className="setup-copy">
+            <p className="eyebrow">Browser interview recovery</p>
+            <h1>Your saved interview was not changed.</h1>
+            <p role="alert">{restore.error}</p>
+            {restore.raw !== null && (
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => downloadRecoveryExport(restore.raw!)}
+              >
+                Export recovery copy
+              </button>
+            )}
+            <p>
+              <a href="/preview">Open the authenticated preview to review or import this record.</a>
+            </p>
+          </div>
+        </section>
+      </main>
+    )
+  }
+
   function updateAnswer(patch: Partial<AnswerState>) {
     setSession((current) => {
       const currentAnswer = current.answers[activeItem.id] ?? { notes: '' }
@@ -264,7 +312,7 @@ function App() {
     if (!window.confirm('Reset this interview and permanently clear all notes and scores?')) {
       return
     }
-    localStorage.removeItem(STORAGE_KEY)
+    localStorage.removeItem(LEGACY_STORAGE_KEY)
     setSession(createInitialSession())
   }
 

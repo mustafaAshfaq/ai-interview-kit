@@ -1,4 +1,13 @@
 import { useEffect, useState, type FormEvent } from 'react'
+import { interviewSections } from './interviewData'
+import {
+  calculateLegacyTimerPreview,
+  createLegacyImportFingerprint,
+  createLegacyImportId,
+  downloadRecoveryExport,
+  LEGACY_STORAGE_KEY,
+  parseLegacyInterview,
+} from './legacyInterviewImport.mjs'
 import './preview.css'
 
 type PreviewUser = { name: string }
@@ -10,6 +19,11 @@ type InterviewSummary = {
   templateVersion: string
   revision: number
 }
+
+const itemsById = new Map(
+  interviewSections.flatMap((section) => section.items.map((item) => [item.id, item] as const)),
+)
+const knownItemIds = new Set(itemsById.keys())
 
 function Preview() {
   const [user, setUser] = useState<PreviewUser | null>(null)
@@ -213,9 +227,308 @@ function Preview() {
               </ul>
             )}
           </section>
+          <LegacyImportPanel />
         </>
       )}
     </main>
+  )
+}
+
+function LegacyImportPanel() {
+  const [source] = useState(() => {
+    try {
+      const raw = localStorage.getItem(LEGACY_STORAGE_KEY)
+      return {
+        raw,
+        record: raw === null ? null : parseLegacyInterview(raw, knownItemIds),
+        storageError: '',
+        previewedAt: Date.now(),
+      }
+    } catch {
+      return {
+        raw: null,
+        record: null,
+        storageError: 'Browser storage is unavailable. No local interview was changed.',
+        previewedAt: Date.now(),
+      }
+    }
+  })
+  const [correctedRemaining, setCorrectedRemaining] = useState('')
+  const [timerCorrectionConfirmed, setTimerCorrectionConfirmed] = useState(false)
+  const [timerCorrectionConfirmedAt, setTimerCorrectionConfirmedAt] = useState<number | null>(null)
+  const [importConfirmed, setImportConfirmed] = useState(false)
+  const [importing, setImporting] = useState(false)
+  const [importError, setImportError] = useState('')
+  const [importedInterviewId, setImportedInterviewId] = useState('')
+  const [importWasReplay, setImportWasReplay] = useState(false)
+  const [importVerified, setImportVerified] = useState(false)
+  const [originalDeleted, setOriginalDeleted] = useState(false)
+
+  const { raw: legacyRaw, record: legacyRecord, storageError: legacyStorageError } = source
+  const timerPreview = legacyRecord?.kind === 'valid'
+    ? calculateLegacyTimerPreview(legacyRecord.session, source.previewedAt)
+    : null
+  const canImportLegacy = legacyRecord?.kind === 'valid'
+    && Boolean(legacyRecord.session.startedAt)
+    && timerPreview !== null
+    && (!timerPreview.requiresCorrection
+      || (Number.isInteger(Number(correctedRemaining))
+        && correctedRemaining.trim() !== ''
+        && Number(correctedRemaining) >= 0
+        && Number(correctedRemaining) <= 3600
+        && timerCorrectionConfirmed))
+
+  async function importLegacyInterview() {
+    if (!legacyRaw || legacyRecord?.kind !== 'valid' || !canImportLegacy) return
+    setImporting(true)
+    setImportError('')
+    try {
+      const csrf = await fetch('/bff/csrf', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      })
+      if (!csrf.ok) throw new Error('Could not prepare a secure import request.')
+      const { requestToken } = await csrf.json() as { requestToken: string }
+
+      const session = legacyRecord.session
+      const stableImportId = await createLegacyImportId(session.startedAt!)
+      const sourceFingerprint = await createLegacyImportFingerprint(legacyRaw)
+      const timestampCorrection = timerPreview?.requiresCorrection ?? false
+      const requestPreviewedAt = timerCorrectionConfirmedAt ?? source.previewedAt
+      const response = await fetch('/bff/interviews/import', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-TOKEN': requestToken,
+        },
+        body: JSON.stringify({
+          importId: stableImportId,
+          sourceFingerprint,
+          candidateName: session.candidateName,
+          interviewerName: session.interviewerName,
+          startedAt: session.startedAt,
+          activeItemId: session.activeItemId,
+          remainingSeconds: session.remainingSeconds,
+          timerRunning: session.timerRunning,
+          lastTickAtMilliseconds: typeof session.lastTickAt === 'number'
+            ? session.lastTickAt
+            : null,
+          correctedRemainingSeconds: timestampCorrection ? Number(correctedRemaining) : null,
+          timerCorrectionConfirmed: timestampCorrection,
+          previewedAt: new Date(source.previewedAt).toISOString(),
+          timerCorrectionConfirmedAt: timestampCorrection
+            ? new Date(requestPreviewedAt).toISOString()
+            : null,
+          answers: Object.fromEntries(
+            Object.entries(session.answers).map(([itemId, answer]) => [
+              itemId,
+              { notes: answer.notes, score: answer.score ?? null },
+            ]),
+          ),
+        }),
+      })
+      if (!response.ok) {
+        throw new Error(response.status === 400
+          ? 'The server rejected this interview or timer correction. The browser copy is unchanged.'
+          : response.status === 409
+            ? 'This browser interview changed after a previous attempt. The earlier import was not duplicated; keep and review the browser copy.'
+            : 'The import was not confirmed by the server. The browser copy is unchanged; retrying is safe.')
+      }
+
+      const imported = await response.json() as { id?: unknown }
+      if (typeof imported.id !== 'string') {
+        throw new Error('The server response did not confirm an imported interview. The browser copy is unchanged.')
+      }
+      setImportWasReplay(response.status === 200)
+      setImportedInterviewId(imported.id)
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : 'The import was not confirmed. The browser copy is unchanged.')
+    } finally {
+      setImporting(false)
+    }
+  }
+
+  function deleteOriginalAfterVerification() {
+    if (!importVerified || !legacyRaw) return
+    if (!window.confirm('Delete the original browser copy? This cannot be undone.')) return
+    try {
+      if (localStorage.getItem(LEGACY_STORAGE_KEY) !== legacyRaw) {
+        setImportError('The browser interview changed after import. It was not deleted; export or review the newer copy.')
+        return
+      }
+      localStorage.removeItem(LEGACY_STORAGE_KEY)
+      setOriginalDeleted(true)
+    } catch {
+      setImportError('The original browser interview could not be deleted. It remains unchanged.')
+    }
+  }
+
+  return (
+    <section className="legacy-import preview-card" aria-labelledby="legacy-import-heading">
+      <h2 id="legacy-import-heading">Import an existing browser interview</h2>
+      <p>
+        This reads the v1 browser record without changing it. It has no recorded
+        owner and will only be assigned to your signed-in account after you confirm.
+        Original question wording and catalog version cannot be proven; only reviewed
+        matching item IDs are mapped, and unknown IDs or invalid evidence block import.
+      </p>
+      {legacyStorageError && <p role="alert">{legacyStorageError}</p>}
+      {!legacyStorageError && legacyRaw === null && (
+        <p>No existing browser interview record was found.</p>
+      )}
+      {legacyRecord?.kind === 'invalid' && legacyRaw !== null && (
+        <div role="alert">
+          <p>{legacyRecord.error}</p>
+          <button type="button" onClick={() => downloadRecoveryExport(legacyRaw)}>
+            Export recovery copy
+          </button>
+        </div>
+      )}
+      {legacyRecord?.kind === 'unsupported' && legacyRaw !== null && (
+        <div role="alert">
+          <p>{legacyRecord.error} Nothing was discarded or imported.</p>
+          <button type="button" onClick={() => downloadRecoveryExport(legacyRaw)}>
+            Export recovery copy
+          </button>
+        </div>
+      )}
+      {legacyRecord?.kind === 'valid' && !legacyRecord.session.startedAt && (
+        <p role="alert">This browser record has not started an interview, so it cannot be imported.</p>
+      )}
+      {legacyRecord?.kind === 'valid' && legacyRecord.session.startedAt && !importedInterviewId && (
+        <>
+          <dl className="legacy-import-summary">
+            <div><dt>Candidate</dt><dd>{legacyRecord.session.candidateName}</dd></div>
+            <div><dt>Interviewer</dt><dd>{legacyRecord.session.interviewerName || 'Not recorded'}</dd></div>
+            <div><dt>Evidence entries</dt><dd>{Object.keys(legacyRecord.session.answers).length}</dd></div>
+            <div><dt>Started</dt><dd>{new Date(legacyRecord.session.startedAt).toLocaleString()}</dd></div>
+          </dl>
+          <details className="legacy-evidence-preview" open>
+            <summary>Review all captured evidence</summary>
+            {Object.keys(legacyRecord.session.answers).length === 0 ? (
+              <p>No evidence entries were saved.</p>
+            ) : (
+              <ul>
+                {Object.entries(legacyRecord.session.answers).map(([itemId, answer]) => {
+                  const item = itemsById.get(itemId)
+                  return (
+                    <li key={itemId}>
+                      <h3>{item?.title ?? itemId}</h3>
+                      <p>Score: {answer.score ?? 'Not scored'}</p>
+                      <pre>{answer.notes || '(No notes)'}</pre>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </details>
+          {timerPreview?.requiresCorrection ? (
+            <div className="legacy-timer-correction">
+              <p role="alert">
+                The timer was running, but its saved timestamp is missing, invalid,
+                or in the future. Enter and confirm the corrected time remaining;
+                time since your confirmation will be deducted at import.
+              </p>
+              <label>
+                Corrected remaining seconds (0–3600)
+                <input
+                  type="number"
+                  min={0}
+                  max={3600}
+                  step={1}
+                  value={correctedRemaining}
+                  onChange={(event) => {
+                    setCorrectedRemaining(event.target.value)
+                    setTimerCorrectionConfirmed(false)
+                    setTimerCorrectionConfirmedAt(null)
+                  }}
+                />
+              </label>
+              <label className="legacy-confirm">
+                <input
+                  type="checkbox"
+                  checked={timerCorrectionConfirmed}
+                  onChange={(event) => {
+                    setTimerCorrectionConfirmed(event.target.checked)
+                    setTimerCorrectionConfirmedAt(event.target.checked ? Date.now() : null)
+                  }}
+                />
+                I confirm this corrected remaining time.
+              </label>
+            </div>
+          ) : (
+            <p>
+              Timer preview:{' '}
+              {legacyRecord.session.timerRunning
+                ? `${legacyRecord.session.remainingSeconds}s saved − ${timerPreview?.elapsedSeconds ?? 0}s elapsed = ${timerPreview?.remainingSeconds ?? 0}s at preview`
+                : `${legacyRecord.session.remainingSeconds}s remaining; paused`}
+              {legacyRecord.session.timerRunning
+                ? '. More time will be deducted through the successful import.'
+                : ''}
+            </p>
+          )}
+          <label className="legacy-confirm">
+            <input
+              type="checkbox"
+              checked={importConfirmed}
+              onChange={(event) => setImportConfirmed(event.target.checked)}
+            />
+            I reviewed the preview and understand the owner and original question wording/version cannot be verified.
+          </label>
+          {importError && <p role="alert">{importError}</p>}
+          <button
+            type="button"
+            disabled={!canImportLegacy || !importConfirmed || importing}
+            onClick={() => void importLegacyInterview()}
+          >
+            {importing ? 'Importing…' : 'Import this interview'}
+          </button>
+          <button
+            type="button"
+            className="preview-secondary"
+            onClick={() => downloadRecoveryExport(legacyRaw!)}
+          >
+            Export a recovery copy
+          </button>
+        </>
+      )}
+      {importedInterviewId && (
+        <div>
+          <p role="status">
+            {importWasReplay
+              ? 'An earlier request already imported this browser interview; the server returned the existing interview.'
+              : 'The server confirmed the import.'}
+            {' '}The original browser copy is still preserved.
+          </p>
+          <p>
+            <a href={`/preview/interview/${importedInterviewId}`}>Open the imported interview and verify its evidence.</a>
+          </p>
+          {!originalDeleted && (
+            <>
+              <label className="legacy-confirm">
+                <input
+                  type="checkbox"
+                  checked={importVerified}
+                  onChange={(event) => setImportVerified(event.target.checked)}
+                />
+                I opened and verified the imported interview.
+              </label>
+              <button
+                type="button"
+                className="preview-secondary"
+                disabled={!importVerified}
+                onClick={deleteOriginalAfterVerification}
+              >
+                Delete the original browser copy…
+              </button>
+            </>
+          )}
+          {originalDeleted && <p>The original browser copy was deleted after your confirmation.</p>}
+          {importError && <p role="alert">{importError}</p>}
+        </div>
+      )}
+    </section>
   )
 }
 

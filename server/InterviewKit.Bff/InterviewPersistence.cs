@@ -1,6 +1,7 @@
 using System.Data;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -68,6 +69,50 @@ public sealed class InterviewCatalog
             : throw new InvalidOperationException($"Template version '{version}' is invalid.");
 }
 
+public static class LegacyInterviewItemMapping
+{
+    private static readonly IReadOnlyDictionary<string, string> ReviewedV1Items =
+        new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["profile-ownership"] = "profile-ownership",
+            ["fundamentals-types"] = "fundamentals-types",
+            ["fundamentals-runtime"] = "fundamentals-runtime",
+            ["fundamentals-async"] = "fundamentals-async",
+            ["fundamentals-oop-solid"] = "fundamentals-oop-solid",
+            ["backend-api"] = "backend-api",
+            ["backend-events"] = "backend-events",
+            ["backend-saga-data"] = "backend-saga-data",
+            ["frontend-react"] = "frontend-react",
+            ["frontend-angular"] = "frontend-angular",
+            ["frontend-quality"] = "frontend-quality",
+            ["cloud-platform"] = "cloud-platform",
+            ["cloud-data-messaging"] = "cloud-data-messaging",
+            ["cloud-delivery"] = "cloud-delivery",
+            ["ai-rag-pipeline"] = "ai-rag-pipeline",
+            ["ai-langchain-langgraph"] = "ai-langchain-langgraph",
+            ["ai-autonomous-agents"] = "ai-autonomous-agents",
+            ["coding-idempotency"] = "coding-idempotency",
+            ["coding-solid-refactor"] = "coding-solid-refactor",
+            ["coding-async-resources"] = "coding-async-resources",
+            ["design-claims-platform"] = "design-claims-platform",
+            ["decision-summary"] = "decision-summary",
+        };
+
+    public static bool TryMap(string? legacyItemId, out string? currentItemId)
+    {
+        if (legacyItemId is not null
+            && ReviewedV1Items.TryGetValue(legacyItemId, out var mappedItemId))
+        {
+            currentItemId = mappedItemId;
+            return true;
+        }
+
+        currentItemId = null;
+        return false;
+    }
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record InterviewAnswer(string Notes, int? Score);
 
 public sealed record InterviewListItem(
@@ -121,6 +166,40 @@ public sealed record SaveInterviewRequest(
     long ExpectedRevision,
     Dictionary<string, InterviewAnswer>? Answers);
 
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record ImportInterviewRequest(
+    Guid ImportId,
+    string? SourceFingerprint,
+    string? CandidateName,
+    string? InterviewerName,
+    DateTimeOffset? StartedAt,
+    string? ActiveItemId,
+    int? RemainingSeconds,
+    bool? TimerRunning,
+    double? LastTickAtMilliseconds,
+    int? CorrectedRemainingSeconds,
+    bool? TimerCorrectionConfirmed,
+    DateTimeOffset? TimerCorrectionConfirmedAt,
+    DateTimeOffset? PreviewedAt,
+    Dictionary<string, InterviewAnswer>? Answers);
+
+public sealed record ImportInterviewData(
+    Guid ImportId,
+    string SourceFingerprint,
+    string CandidateName,
+    string InterviewerName,
+    DateTimeOffset StartedAt,
+    string ActiveItemId,
+    int RemainingSecondsAtPreview,
+    bool TimerRunningAtPreview,
+    DateTimeOffset PreviewedAt,
+    Dictionary<string, InterviewAnswer> Answers);
+
+public sealed record InterviewImportResult(
+    InterviewDetails? Interview,
+    bool Replayed,
+    bool SourceChanged = false);
+
 public enum InterviewUpdateResult
 {
     Updated,
@@ -136,6 +215,10 @@ public interface IInterviewRepository
         string ownerId,
         string candidateName,
         string interviewerName,
+        CancellationToken cancellationToken);
+    Task<InterviewImportResult> ImportAsync(
+        string ownerId,
+        ImportInterviewData request,
         CancellationToken cancellationToken);
     Task<InterviewUpdateResult> UpdateAsync(
         Guid id,
@@ -323,6 +406,137 @@ public sealed class PostgresInterviewRepository(
             1,
             new Dictionary<string, InterviewAnswer>(StringComparer.Ordinal),
             catalog.Snapshot);
+    }
+
+    public async Task<InterviewImportResult> ImportAsync(
+        string ownerId,
+        ImportInterviewData request,
+        CancellationToken cancellationToken)
+    {
+        await EnsureInitializedAsync(cancellationToken);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted,
+            cancellationToken);
+
+        await using (var claim = new NpgsqlCommand(
+            """
+            INSERT INTO interview_import_receipts (owner_id, import_id, source_fingerprint)
+            VALUES (@owner_id, @import_id, @source_fingerprint)
+            ON CONFLICT (owner_id, import_id) DO NOTHING
+            """,
+            connection,
+            transaction))
+        {
+            claim.Parameters.AddWithValue("owner_id", ownerId);
+            claim.Parameters.AddWithValue("import_id", request.ImportId);
+            claim.Parameters.AddWithValue("source_fingerprint", request.SourceFingerprint);
+            if (await claim.ExecuteNonQueryAsync(cancellationToken) == 0)
+            {
+                await using var receipt = new NpgsqlCommand(
+                    """
+                    SELECT source_fingerprint, interview_id
+                    FROM interview_import_receipts
+                    WHERE owner_id = @owner_id AND import_id = @import_id
+                    """,
+                    connection,
+                    transaction);
+                receipt.Parameters.AddWithValue("owner_id", ownerId);
+                receipt.Parameters.AddWithValue("import_id", request.ImportId);
+                await using var reader = await receipt.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken))
+                {
+                    throw new InvalidOperationException("The import receipt is missing.");
+                }
+
+                var existingFingerprint = reader.GetString(0);
+                var existingId = reader.GetGuid(1);
+                await reader.DisposeAsync();
+                await transaction.CommitAsync(cancellationToken);
+                if (!string.Equals(
+                    existingFingerprint,
+                    request.SourceFingerprint,
+                    StringComparison.Ordinal))
+                {
+                    return new InterviewImportResult(null, true, true);
+                }
+
+                var existing = await GetAsync(existingId, ownerId, cancellationToken)
+                    ?? throw new InvalidOperationException("The imported interview is missing.");
+                return new InterviewImportResult(existing, true);
+            }
+        }
+
+        var id = Guid.NewGuid();
+        await using (var interview = new NpgsqlCommand(
+            """
+            INSERT INTO interviews
+                (id, owner_id, template_version, candidate_name, interviewer_name,
+                 started_at, active_item_id, remaining_seconds, timer_started_at)
+            VALUES
+                (@id, @owner_id, @template_version, @candidate_name, @interviewer_name,
+                 @started_at, @active_item_id, @remaining_seconds, @timer_started_at)
+            """,
+            connection,
+            transaction))
+        {
+            interview.Parameters.AddWithValue("id", id);
+            interview.Parameters.AddWithValue("owner_id", ownerId);
+            interview.Parameters.AddWithValue("template_version", catalog.Version);
+            interview.Parameters.AddWithValue("candidate_name", request.CandidateName);
+            interview.Parameters.AddWithValue("interviewer_name", request.InterviewerName);
+            interview.Parameters.AddWithValue("started_at", request.StartedAt);
+            interview.Parameters.AddWithValue("active_item_id", request.ActiveItemId);
+            interview.Parameters.AddWithValue("remaining_seconds", request.RemainingSecondsAtPreview);
+            interview.Parameters.Add(
+                "timer_started_at",
+                NpgsqlDbType.TimestampTz).Value = request.TimerRunningAtPreview
+                && request.RemainingSecondsAtPreview > 0
+                    ? request.PreviewedAt
+                    : DBNull.Value;
+            await interview.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        foreach (var (itemId, answer) in request.Answers)
+        {
+            await using var evidence = new NpgsqlCommand(
+                """
+                INSERT INTO interview_evidence
+                    (interview_id, template_version, item_id, notes, score)
+                VALUES
+                    (@id, @template_version, @item_id, @notes, @score)
+                """,
+                connection,
+                transaction);
+            evidence.Parameters.AddWithValue("id", id);
+            evidence.Parameters.AddWithValue("template_version", catalog.Version);
+            evidence.Parameters.AddWithValue("item_id", itemId);
+            evidence.Parameters.AddWithValue("notes", answer.Notes);
+            evidence.Parameters.AddWithValue(
+                "score",
+                answer.Score is null ? DBNull.Value : answer.Score.Value);
+            await evidence.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using (var receipt = new NpgsqlCommand(
+            """
+            UPDATE interview_import_receipts
+            SET interview_id = @interview_id
+            WHERE owner_id = @owner_id AND import_id = @import_id
+            """,
+            connection,
+            transaction))
+        {
+            receipt.Parameters.AddWithValue("interview_id", id);
+            receipt.Parameters.AddWithValue("owner_id", ownerId);
+            receipt.Parameters.AddWithValue("import_id", request.ImportId);
+            await receipt.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        var imported = await GetAsync(id, ownerId, cancellationToken)
+            ?? throw new InvalidOperationException("The imported interview is missing.");
+        return new InterviewImportResult(imported, false);
     }
 
     public async Task<InterviewUpdateResult> UpdateAsync(
@@ -554,6 +768,29 @@ public sealed class PostgresInterviewRepository(
 
                 await using var markMigration = new NpgsqlCommand(
                     "INSERT INTO schema_migrations (version) VALUES (2)",
+                    connection,
+                    transaction);
+                await markMigration.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            await using var importMigrationCheck = new NpgsqlCommand(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 3)",
+                connection,
+                transaction);
+            var importMigrationApplied =
+                (bool)(await importMigrationCheck.ExecuteScalarAsync(cancellationToken))!;
+            if (!importMigrationApplied)
+            {
+                await using (var migration = new NpgsqlCommand(
+                    ReadResource("InterviewKit.Bff.Migrations.003_legacy_import_receipts.sql"),
+                    connection,
+                    transaction))
+                {
+                    await migration.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                await using var markMigration = new NpgsqlCommand(
+                    "INSERT INTO schema_migrations (version) VALUES (3)",
                     connection,
                     transaction);
                 await markMigration.ExecuteNonQueryAsync(cancellationToken);

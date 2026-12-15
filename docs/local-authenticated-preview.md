@@ -3,8 +3,9 @@
 This is an opt-in, local-only preview for authenticated private interviews. It
 uses Keycloak for sign-in and PostgreSQL for both Keycloak and interview data
 in separate local database services. The BFF and Vite run on the host. Use
-synthetic data only; this preview does not import, delete, or change the
-existing browser interview.
+synthetic data only; the existing browser interview is unchanged unless you
+explicitly import it and later confirm deletion after verifying the imported
+copy.
 
 ## Local bootstrap
 
@@ -62,8 +63,13 @@ Requirements: Podman with `podman compose`, .NET 10 SDK, Node.js, and npm.
 
    In a second terminal, run `npm run dev`. Open
    `http://127.0.0.1:5173/preview`, sign in, and create or resume a private
-   interview. Vite proxies `/bff` requests to the BFF. The built app is also
-   served by the BFF at `http://127.0.0.1:5080/preview`.
+   interview. If this browser has a v1 interview saved at `/`, the authenticated
+   preview offers a separate preview and explicit import. Review the record and
+   confirm before importing; the original stays in browser storage until you
+   open and verify the imported interview and explicitly confirm deletion.
+   Malformed or unsupported records cannot be imported, but can be exported as
+   a recovery copy. Vite proxies `/bff` requests to the BFF. The built app is
+   also served by the BFF at `http://127.0.0.1:5080/preview`.
 
 The BFF applies checked-in PostgreSQL migrations on the first private interview
 request and seeds the immutable v1 template repeatably. Template catalog
@@ -105,6 +111,12 @@ notes are stored server-side and scoped to the authenticated Keycloak subject;
 the browser receives only that user's records. Writes use revision checks,
 return conflicts rather than overwriting stale edits, and preserve the active
 page's unsaved values when a save fails. There is no finish, lock, delete, or
-legacy import flow. The existing browser interview at `/` retains its current
-localStorage behavior and is not imported, overwritten, or cleared by
-`/preview`.
+general interview deletion flow. Browser localStorage is also unencrypted and
+has no backup; use the recovery export before attempting to repair a damaged
+record. Import is explicit, validates the complete record on the browser and
+server, and uses an owner-scoped durable receipt so retrying an interrupted
+request does not duplicate it. A v1 record cannot prove its original catalog
+wording/version or its owner; only reviewed item IDs are mapped, and unknown
+IDs or invalid evidence block import. Never treat the imported data as
+verified until you inspect it. The original browser copy is retained unless
+you verify the imported interview and explicitly confirm deletion.
