@@ -297,6 +297,50 @@ app.MapPost("/bff/interviews", async (
     return Results.Created($"/bff/interviews/{created.Id}", created);
 }).RequireAuthorization("CurrentAuthorizedUser");
 
+app.MapPost("/bff/interviews/import", async (
+    HttpContext context,
+    ImportInterviewRequest request,
+    IAntiforgery antiforgery,
+    InterviewCatalog catalog,
+    IInterviewRepository interviews,
+    TimeProvider clock,
+    CancellationToken cancellationToken) =>
+{
+    if (!await HasValidCsrfToken(context, antiforgery))
+    {
+        return Results.BadRequest(new { error = "A valid CSRF token is required." });
+    }
+
+    var ownerId = GetOwnerId(context.User);
+    if (ownerId is null)
+    {
+        return Results.Unauthorized();
+    }
+
+    if (!TryCreateImportData(request, catalog, clock.GetUtcNow(), out var import))
+    {
+        return Results.BadRequest(new
+        {
+            error = "The browser interview is invalid or its timer correction has not been confirmed.",
+        });
+    }
+
+    var result = await interviews.ImportAsync(ownerId, import, cancellationToken);
+    if (result.SourceChanged)
+    {
+        return Results.Conflict(new
+        {
+            error = "This browser interview changed after a previous import attempt. The earlier imported interview was not duplicated.",
+        });
+    }
+
+    var imported = result.Interview
+        ?? throw new InvalidOperationException("The import repository returned no interview.");
+    return result.Replayed
+        ? Results.Ok(imported)
+        : Results.Created($"/bff/interviews/{imported.Id}", imported);
+}).RequireAuthorization("CurrentAuthorizedUser");
+
 app.MapGet("/bff/interviews/{id:guid}", async (
     Guid id,
     ClaimsPrincipal user,
@@ -426,6 +470,121 @@ static async Task<bool> HasValidCsrfToken(HttpContext context, IAntiforgery anti
     {
         return false;
     }
+}
+
+static bool TryCreateImportData(
+    ImportInterviewRequest request,
+    InterviewCatalog catalog,
+    DateTimeOffset now,
+    out ImportInterviewData import)
+{
+    import = null!;
+    var candidateName = request.CandidateName?.Trim();
+    var interviewerName = request.InterviewerName?.Trim();
+    if (request.ImportId == Guid.Empty
+        || request.SourceFingerprint is null
+        || request.SourceFingerprint.Length != 64
+        || request.SourceFingerprint.Any(character => !Uri.IsHexDigit(character))
+        || string.IsNullOrWhiteSpace(candidateName)
+        || candidateName.Length > 200
+        || interviewerName is null
+        || interviewerName.Length > 200
+        || request.StartedAt is null
+        || request.StartedAt > now
+        || request.ActiveItemId is null
+        || request.RemainingSeconds is not (>= 0 and <= 3600)
+        || request.TimerRunning is null
+        || request.PreviewedAt is null
+        || request.PreviewedAt > now
+        || request.Answers is null)
+    {
+        return false;
+    }
+
+    if (!LegacyInterviewItemMapping.TryMap(request.ActiveItemId, out var activeItemId)
+        || !catalog.ContainsItem(catalog.Version, activeItemId!))
+    {
+        return false;
+    }
+
+    var answers = new Dictionary<string, InterviewAnswer>(StringComparer.Ordinal);
+    foreach (var (legacyItemId, answer) in request.Answers)
+    {
+        if (!LegacyInterviewItemMapping.TryMap(legacyItemId, out var itemId)
+            || !catalog.ContainsItem(catalog.Version, itemId!)
+            || answer is null
+            || answer.Notes is null
+            || answer.Score is < 1 or > 5)
+        {
+            return false;
+        }
+
+        answers.Add(itemId!, answer);
+    }
+
+    var running = request.TimerRunning.Value;
+    var remainingAtPreview = request.RemainingSeconds.Value;
+    var timerAnchor = request.PreviewedAt.Value;
+    if (running)
+    {
+        var timestampIsValid = request.LastTickAtMilliseconds is double milliseconds
+            && double.IsFinite(milliseconds)
+            && milliseconds == Math.Truncate(milliseconds)
+            && milliseconds is >= -62135596800000d and <= 253402300799999d;
+        DateTimeOffset? lastTick = timestampIsValid
+            ? DateTimeOffset.FromUnixTimeMilliseconds((long)request.LastTickAtMilliseconds!.Value)
+            : null;
+        timestampIsValid = lastTick is not null && lastTick <= request.PreviewedAt;
+
+        if (timestampIsValid)
+        {
+            if (request.CorrectedRemainingSeconds is not null
+                || request.TimerCorrectionConfirmed is true
+                || request.TimerCorrectionConfirmedAt is not null)
+            {
+                return false;
+            }
+
+            var elapsed = Math.Max(0, Math.Floor(
+                (request.PreviewedAt.Value - lastTick!.Value).TotalSeconds));
+            remainingAtPreview = Math.Max(
+                0,
+                remainingAtPreview - (int)Math.Min(int.MaxValue, elapsed));
+        }
+        else
+        {
+            if (request.CorrectedRemainingSeconds is not (>= 0 and <= 3600)
+                || request.TimerCorrectionConfirmed is not true
+                || request.TimerCorrectionConfirmedAt is null
+                || request.TimerCorrectionConfirmedAt < request.PreviewedAt
+                || request.TimerCorrectionConfirmedAt > now)
+            {
+                return false;
+            }
+
+            remainingAtPreview = request.CorrectedRemainingSeconds.Value;
+            timerAnchor = request.TimerCorrectionConfirmedAt.Value;
+        }
+    }
+    else if (request.CorrectedRemainingSeconds is not null
+        || request.TimerCorrectionConfirmed is true
+        || request.TimerCorrectionConfirmedAt is not null)
+    {
+        return false;
+    }
+
+    import = new ImportInterviewData(
+        request.ImportId,
+        request.SourceFingerprint.ToLowerInvariant(),
+        candidateName,
+        interviewerName,
+        request.StartedAt.Value,
+        activeItemId!,
+        remainingAtPreview,
+        running,
+        timerAnchor,
+        answers);
+    return true;
 }
 
 static string GetSafeReturnUri(string? returnUrl, IConfiguration configuration)

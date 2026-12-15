@@ -110,20 +110,95 @@ public sealed class PostgresInterviewRepositoryTests
                 3,
                 (await afterRestart.GetAsync(interview.Id, "owner-1", default))?.Revision);
 
+            var importId = Guid.NewGuid();
+            var previewedAt = clock.GetUtcNow().AddSeconds(-15);
+            var import = new ImportInterviewData(
+                importId,
+                new string('a', 64),
+                "Imported Candidate",
+                "Interviewer",
+                clock.GetUtcNow().AddMinutes(-20),
+                firstItem,
+                600,
+                true,
+                previewedAt,
+                new Dictionary<string, InterviewAnswer>
+                {
+                    [firstItem] = new("Imported evidence", 5),
+                });
+            var imported = await afterRestart.ImportAsync("owner-1", import, default);
+            Assert.False(imported.Replayed);
+            var importedInterview = Assert.IsType<InterviewDetails>(imported.Interview);
+            Assert.Equal(
+                "Imported evidence",
+                importedInterview.Answers[firstItem].Notes);
+            Assert.Null(await afterRestart.GetAsync(importedInterview.Id, "owner-2", default));
+            var remainingBeforeRetry = importedInterview.RemainingSeconds;
+            var replay = await afterRestart.ImportAsync(
+                "owner-1",
+                import with
+                {
+                    CandidateName = "Changed on retry",
+                    Answers = new Dictionary<string, InterviewAnswer>
+                    {
+                        [firstItem] = new("Changed evidence", 1),
+                    },
+                },
+                default);
+            Assert.True(replay.Replayed);
+            var replayedInterview = Assert.IsType<InterviewDetails>(replay.Interview);
+            Assert.Equal(importedInterview.Id, replayedInterview.Id);
+            Assert.Equal("Imported Candidate", replayedInterview.CandidateName);
+            Assert.Equal("Imported evidence", replayedInterview.Answers[firstItem].Notes);
+            Assert.Equal(remainingBeforeRetry, replayedInterview.RemainingSeconds);
+
+            clock.Advance(TimeSpan.FromSeconds(10));
+            var continuingImport = await afterRestart.GetAsync(
+                importedInterview.Id,
+                "owner-1",
+                default);
+            Assert.Equal(remainingBeforeRetry - 10, continuingImport?.RemainingSeconds);
+            Assert.True(continuingImport?.TimerRunning);
+
+            var failedImportId = Guid.NewGuid();
+            var invalidImport = import with
+            {
+                ImportId = failedImportId,
+                Answers = new Dictionary<string, InterviewAnswer>
+                {
+                    [firstItem] = new("Must roll back", 9),
+                },
+            };
+            await Assert.ThrowsAsync<PostgresException>(
+                () => afterRestart.ImportAsync("owner-1", invalidImport, default));
+            Assert.Equal(2, (await afterRestart.ListAsync("owner-1", default)).Count);
+            var recovered = await afterRestart.ImportAsync(
+                "owner-1",
+                invalidImport with
+                {
+                    Answers = new Dictionary<string, InterviewAnswer>
+                    {
+                        [firstItem] = new("Retry succeeded", 3),
+                    },
+                },
+                default);
+            Assert.False(recovered.Replayed);
+            Assert.Equal(3, (await afterRestart.ListAsync("owner-1", default)).Count);
+
             var paused = await afterRestart.SetTimerRunningAsync(
                 interview.Id,
                 "owner-1",
                 false,
                 default);
-            Assert.Equal(3583, paused?.RemainingSeconds);
+            Assert.Equal(3573, paused?.RemainingSeconds);
             Assert.False(paused?.TimerRunning);
             clock.Advance(TimeSpan.FromMinutes(1));
             Assert.Equal(
-                3583,
+                3573,
                 (await afterRestart.GetAsync(interview.Id, "owner-1", default))?.RemainingSeconds);
 
             await afterRestart.SetTimerRunningAsync(interview.Id, "owner-1", true, default);
-            clock.Advance(TimeSpan.FromSeconds(3583));
+            clock.Advance(TimeSpan.FromSeconds(3573));
             var expired = await afterRestart.GetAsync(interview.Id, "owner-1", default);
             Assert.Equal(0, expired?.RemainingSeconds);
             Assert.False(expired?.TimerRunning);

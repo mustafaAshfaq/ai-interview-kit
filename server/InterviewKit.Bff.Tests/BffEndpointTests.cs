@@ -390,12 +390,177 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
         Assert.Equal(System.Net.HttpStatusCode.BadRequest, invalidItem.StatusCode);
     }
 
+    [Fact]
+    public async Task LegacyImportIsValidatedOwnerScopedAndIdempotent()
+    {
+        factory.Interviews.Reset();
+        factory.Authorization.Result = AccessCheck.Allowed;
+        using var owner = factory.CreateClient();
+        var importId = Guid.NewGuid();
+        var previewedAt = DateTimeOffset.UtcNow.AddSeconds(-30);
+        var request = new ImportInterviewRequest(
+            importId,
+            new string('a', 64),
+            "Imported Candidate",
+            "Interviewer",
+            DateTimeOffset.UtcNow.AddMinutes(-20),
+            "profile-ownership",
+            300,
+            true,
+            previewedAt.AddSeconds(-20).ToUnixTimeMilliseconds(),
+            null,
+            false,
+            null,
+            previewedAt,
+            new Dictionary<string, InterviewAnswer>
+            {
+                ["profile-ownership"] = new("Specific evidence", 4),
+            });
+
+        using var anonymous = factory.CreateClient();
+        anonymous.DefaultRequestHeaders.Add("X-Test-Anonymous", "true");
+        Assert.Equal(
+            System.Net.HttpStatusCode.Unauthorized,
+            (await anonymous.PostAsJsonAsync("/bff/interviews/import", request)).StatusCode);
+
+        Assert.Equal(
+            System.Net.HttpStatusCode.BadRequest,
+            (await owner.PostAsJsonAsync("/bff/interviews/import", request)).StatusCode);
+        owner.DefaultRequestHeaders.Add("X-CSRF-TOKEN", await GetRequestToken(owner));
+
+        using var otherOwner = factory.CreateClient();
+        otherOwner.DefaultRequestHeaders.Add("X-Test-Subject", "user-2");
+        otherOwner.DefaultRequestHeaders.Add("X-CSRF-TOKEN", await GetRequestToken(otherOwner));
+        var otherImport = await otherOwner.PostAsJsonAsync("/bff/interviews/import", request);
+        Assert.Equal(System.Net.HttpStatusCode.Created, otherImport.StatusCode);
+        var otherInterview = await otherImport.Content.ReadFromJsonAsync<InterviewDetails>();
+        Assert.NotNull(otherInterview);
+
+        var response = await owner.PostAsJsonAsync("/bff/interviews/import", request);
+        Assert.Equal(System.Net.HttpStatusCode.Created, response.StatusCode);
+        var imported = await response.Content.ReadFromJsonAsync<InterviewDetails>();
+        Assert.NotNull(imported);
+        Assert.Equal("Specific evidence", imported.Answers["profile-ownership"].Notes);
+        Assert.True(imported.TimerRunning);
+        Assert.InRange(imported.RemainingSeconds, 240, 270);
+
+        var replay = await owner.PostAsJsonAsync("/bff/interviews/import", request);
+        Assert.Equal(System.Net.HttpStatusCode.OK, replay.StatusCode);
+        var repeated = await replay.Content.ReadFromJsonAsync<InterviewDetails>();
+        Assert.Equal(imported.Id, repeated?.Id);
+        Assert.Single(await owner.GetFromJsonAsync<InterviewListItem[]>("/bff/interviews") ?? []);
+        var changedSource = await owner.PostAsJsonAsync(
+            "/bff/interviews/import",
+            request with { SourceFingerprint = new string('b', 64) });
+        Assert.Equal(System.Net.HttpStatusCode.Conflict, changedSource.StatusCode);
+        Assert.Equal(
+            System.Net.HttpStatusCode.NotFound,
+            (await otherOwner.GetAsync($"/bff/interviews/{imported.Id}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task LegacyImportRejectsInvalidEvidenceAndRequiresConfirmedTimerCorrection()
+    {
+        factory.Interviews.Reset();
+        factory.Authorization.Result = AccessCheck.Allowed;
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-CSRF-TOKEN", await GetRequestToken(client));
+        var request = ValidImportRequest() with
+        {
+            Answers = new Dictionary<string, InterviewAnswer>
+            {
+                ["unknown-item"] = new("Do not drop this note", 4),
+            },
+        };
+        Assert.Equal(
+            System.Net.HttpStatusCode.BadRequest,
+            (await client.PostAsJsonAsync("/bff/interviews/import", request)).StatusCode);
+
+        request = ValidImportRequest() with
+        {
+            Answers = new Dictionary<string, InterviewAnswer>
+            {
+                ["profile-ownership"] = new("Invalid score", 0),
+            },
+        };
+        Assert.Equal(
+            System.Net.HttpStatusCode.BadRequest,
+            (await client.PostAsJsonAsync("/bff/interviews/import", request)).StatusCode);
+
+        request = ValidImportRequest() with
+        {
+            TimerRunning = true,
+            LastTickAtMilliseconds = null,
+        };
+        Assert.Equal(
+            System.Net.HttpStatusCode.BadRequest,
+            (await client.PostAsJsonAsync("/bff/interviews/import", request)).StatusCode);
+
+        request = ValidImportRequest() with
+        {
+            TimerRunning = true,
+            LastTickAtMilliseconds = request.PreviewedAt!.Value.AddSeconds(5).ToUnixTimeMilliseconds(),
+        };
+        Assert.Equal(
+            System.Net.HttpStatusCode.BadRequest,
+            (await client.PostAsJsonAsync("/bff/interviews/import", request)).StatusCode);
+
+        request = request with
+        {
+            CorrectedRemainingSeconds = 120,
+            TimerCorrectionConfirmed = true,
+            TimerCorrectionConfirmedAt = DateTimeOffset.UtcNow,
+        };
+        Assert.Equal(
+            System.Net.HttpStatusCode.Created,
+            (await client.PostAsJsonAsync("/bff/interviews/import", request)).StatusCode);
+    }
+
+    private static ImportInterviewRequest ValidImportRequest()
+    {
+        var previewedAt = DateTimeOffset.UtcNow.AddSeconds(-30);
+        return new ImportInterviewRequest(
+            Guid.NewGuid(),
+            new string('a', 64),
+            "Imported Candidate",
+            "Interviewer",
+            DateTimeOffset.UtcNow.AddMinutes(-10),
+            "profile-ownership",
+            240,
+            false,
+            null,
+            null,
+            false,
+            null,
+            previewedAt,
+            new Dictionary<string, InterviewAnswer>
+        {
+            ["profile-ownership"] = new("Evidence", 4),
+        });
+    }
+
     private static async Task<string> GetRequestToken(HttpClient client)
     {
         using var response = await client.GetAsync("/bff/csrf");
         response.EnsureSuccessStatusCode();
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         return document.RootElement.GetProperty("requestToken").GetString()!;
+    }
+}
+
+public sealed class LegacyInterviewItemMappingTests
+{
+    [Fact]
+    public void ReviewedMappingCoversTheCurrentCatalogAndRejectsUnknownItems()
+    {
+        var catalog = new InterviewCatalog();
+        foreach (var (itemId, _) in catalog.GetItems(catalog.Version))
+        {
+            Assert.True(LegacyInterviewItemMapping.TryMap(itemId, out var mapped));
+            Assert.Equal(itemId, mapped);
+        }
+
+        Assert.False(LegacyInterviewItemMapping.TryMap("unreviewed-item", out _));
     }
 }
 
@@ -473,11 +638,13 @@ public sealed class FakeInterviewRepository(InterviewCatalog catalog) : IIntervi
 {
     private readonly Dictionary<Guid, (string Owner, InterviewDetails Interview)> records = [];
     private readonly Dictionary<Guid, (int RemainingSeconds, DateTimeOffset? StartedAt)> timers = [];
+    private readonly Dictionary<(string Owner, Guid ImportId), (Guid Id, string Fingerprint)> imports = [];
 
     public void Reset()
     {
         records.Clear();
         timers.Clear();
+        imports.Clear();
     }
 
     public Task<IReadOnlyList<InterviewListItem>> ListAsync(
@@ -529,6 +696,52 @@ public sealed class FakeInterviewRepository(InterviewCatalog catalog) : IIntervi
         records.Add(interview.Id, (ownerId, interview));
         timers.Add(interview.Id, (3600, null));
         return Task.FromResult(interview);
+    }
+
+    public Task<InterviewImportResult> ImportAsync(
+        string ownerId,
+        ImportInterviewData request,
+        CancellationToken cancellationToken)
+    {
+        if (imports.TryGetValue((ownerId, request.ImportId), out var existing))
+        {
+            if (!string.Equals(existing.Fingerprint, request.SourceFingerprint, StringComparison.Ordinal))
+            {
+                return Task.FromResult(new InterviewImportResult(null, true, true));
+            }
+
+            return Task.FromResult(new InterviewImportResult(
+                ReadWithCurrentTimer(records[existing.Id].Interview),
+                true));
+        }
+
+        var id = Guid.NewGuid();
+        var timerStartedAt = request.TimerRunningAtPreview
+            && request.RemainingSecondsAtPreview > 0
+                ? request.PreviewedAt
+                : (DateTimeOffset?)null;
+        var timer = InterviewTimer.Calculate(
+            request.RemainingSecondsAtPreview,
+            timerStartedAt,
+            TimeProvider.System.GetUtcNow());
+        var interview = new InterviewDetails(
+            id,
+            request.CandidateName,
+            request.InterviewerName,
+            request.StartedAt,
+            catalog.Version,
+            request.ActiveItemId,
+            timer.RemainingSeconds,
+            timer.TimerRunning,
+            1,
+            request.Answers,
+            catalog.Snapshot);
+        records.Add(id, (ownerId, interview));
+        timers.Add(id, (request.RemainingSecondsAtPreview, timerStartedAt));
+        imports.Add((ownerId, request.ImportId), (id, request.SourceFingerprint));
+        return Task.FromResult(new InterviewImportResult(
+            ReadWithCurrentTimer(interview),
+            false));
     }
 
     public Task<InterviewUpdateResult> UpdateAsync(
@@ -619,6 +832,11 @@ public sealed class TestAuthenticationHandler(
 
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
     {
+        if (Request.Headers["X-Test-Anonymous"] == "true")
+        {
+            return Task.FromResult(AuthenticateResult.NoResult());
+        }
+
         var subject = Request.Headers["X-Test-Subject"].FirstOrDefault() ?? "user-1";
         var identity = new ClaimsIdentity(
             [new Claim("sub", subject), new Claim("name", "Local User")],
