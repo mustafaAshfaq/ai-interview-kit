@@ -20,9 +20,11 @@ Requirements: Podman with `podman compose`, .NET 10 SDK, Node.js, and npm.
 
 3. Open `http://127.0.0.1:8080`, sign in as `local-admin` using the bootstrap
    password, and create the `interview-kit` realm. In Realm settings, disable
-   user registration. In Realm settings > Sessions, set both **SSO Session
-   Idle** and **SSO Session Max** to 12 hours. Leave client session timeout
-   overrides unset so they inherit the realm settings.
+   user registration. In Realm settings > Sessions, set **SSO Session Idle**
+   to 13 hours and **SSO Session Max** to 12 hours. The longer idle limit
+   ensures the absolute maximum, rather than inactivity, ends a session first.
+   Leave client session timeout overrides unset so they inherit the realm
+   settings.
 4. In the realm, create the realm role `interview-kit-user`. Create an OIDC
    client `interview-kit-bff` with client authentication and standard flow
    enabled; disable direct access grants. Add this redirect URI:
