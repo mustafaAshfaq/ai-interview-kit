@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import test from 'node:test'
+import {
+  clearPrivateInterviewDraft,
+  createPrivateInterviewRecoveryExport,
+  privateInterviewDraftKey,
+  readPrivateInterviewDraft,
+  writePrivateInterviewDraft,
+} from '../src/privateInterviewDraft.mjs'
+
+const privateInterview = await readFile(new URL('../src/PrivateInterview.tsx', import.meta.url), 'utf8')
+
+function createStorage() {
+  const values = new Map()
+  return {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: (key) => values.delete(key),
+  }
+}
+
+const draft = {
+  ownerKey: 'owner/one',
+  interviewId: 'interview:one',
+  revision: 3,
+  updatedAt: '1797336000000',
+  candidateName: 'Candidate',
+  interviewerName: 'Interviewer',
+  activeItemId: 'question-1',
+  answers: { 'question-1': { notes: 'Unsaved evidence', score: 4 } },
+}
+
+test('drafts are isolated by owner and interview across accounts', () => {
+  const storage = createStorage()
+  writePrivateInterviewDraft(storage, draft)
+
+  assert.notEqual(
+    privateInterviewDraftKey(draft.ownerKey, draft.interviewId),
+    privateInterviewDraftKey('owner/two', draft.interviewId),
+  )
+  assert.deepEqual(readPrivateInterviewDraft(storage, draft.ownerKey, draft.interviewId), {
+    formatVersion: 1,
+    ...draft,
+  })
+  assert.equal(readPrivateInterviewDraft(storage, 'owner/two', draft.interviewId), null)
+  assert.equal(readPrivateInterviewDraft(storage, draft.ownerKey, 'interview:two'), null)
+})
+
+test('a saved draft is available after the editing session is recreated', () => {
+  const browserStorage = createStorage()
+  writePrivateInterviewDraft(browserStorage, draft)
+  const restartedSession = {
+    getItem: browserStorage.getItem,
+    setItem: browserStorage.setItem,
+    removeItem: browserStorage.removeItem,
+  }
+
+  assert.equal(
+    readPrivateInterviewDraft(restartedSession, draft.ownerKey, draft.interviewId).answers['question-1'].notes,
+    'Unsaved evidence',
+  )
+})
+
+test('acknowledging a draft does not clear a newer recovery record', () => {
+  const storage = createStorage()
+  writePrivateInterviewDraft(storage, draft)
+  writePrivateInterviewDraft(storage, { ...draft, updatedAt: '1797336000001' })
+
+  assert.equal(
+    clearPrivateInterviewDraft(storage, draft.ownerKey, draft.interviewId, draft.updatedAt),
+    false,
+  )
+  assert.ok(readPrivateInterviewDraft(storage, draft.ownerKey, draft.interviewId))
+})
+
+test('malformed local evidence is reported instead of being restored', () => {
+  const storage = createStorage()
+  writePrivateInterviewDraft(storage, draft)
+  storage.setItem(
+    privateInterviewDraftKey(draft.ownerKey, draft.interviewId),
+    JSON.stringify({
+      formatVersion: 1,
+      ...draft,
+      answers: { 'question-1': { notes: 12, score: 9 } },
+    }),
+  )
+
+  assert.throws(
+    () => readPrivateInterviewDraft(storage, draft.ownerKey, draft.interviewId),
+    /invalid and was not changed/,
+  )
+})
+
+test('recovery export contains the user-triggered unsaved snapshot', () => {
+  const exported = JSON.parse(createPrivateInterviewRecoveryExport(draft))
+
+  assert.equal(exported.format, 'private-interview-recovery')
+  assert.deepEqual(exported.draft, draft)
+})
+
+test('private interview gates draft recovery by authenticated owner and requires explicit conflict and sign-out choices', () => {
+  assert.match(privateInterview, /fetch\('\/bff\/me'/)
+  assert.match(privateInterview, /readPrivateInterviewDraft\(localStorage, identity\.ownerKey, interviewId\)/)
+  assert.match(privateInterview, /persistDraft\(updated\)/)
+  assert.match(privateInterview, /response\.status === 409/)
+  assert.match(privateInterview, /Your recovery draft remains on this device/)
+  assert.match(privateInterview, /if \(changeCounter\.current === savedCounter\)/)
+  assert.match(privateInterview, /Replace server with local draft/)
+  assert.match(privateInterview, /Use server version and discard draft/)
+  assert.match(privateInterview, /Save and sign out/)
+  assert.match(privateInterview, /Export recovery copy and sign out/)
+  assert.match(privateInterview, /Discard draft and sign out/)
+  assert.match(privateInterview, /stored unencrypted in this browser profile/)
+  assert.match(privateInterview, /session expiry does not delete the draft/)
+  assert.doesNotMatch(privateInterview, /localStorage\.removeItem/)
+})

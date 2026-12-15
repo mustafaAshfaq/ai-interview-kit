@@ -10,7 +10,7 @@ import {
 } from './legacyInterviewImport.mjs'
 import './preview.css'
 
-type PreviewUser = { name: string }
+type PreviewUser = { name: string; ownerKey: string }
 type InterviewSummary = {
   id: string
   candidateName: string

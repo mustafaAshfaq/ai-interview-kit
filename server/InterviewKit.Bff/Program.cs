@@ -173,6 +173,7 @@ app.MapGet("/bff/login", async (
 
 app.MapGet("/bff/me", (ClaimsPrincipal user) => Results.Ok(new
 {
+    ownerKey = GetOwnerId(user),
     name = user.Identity?.Name
         ?? user.FindFirst("preferred_username")?.Value
         ?? user.FindFirst("sub")?.Value,

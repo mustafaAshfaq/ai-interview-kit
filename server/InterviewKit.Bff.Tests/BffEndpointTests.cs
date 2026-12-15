@@ -122,6 +122,7 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
         Assert.Equal(System.Net.HttpStatusCode.OK, allowed.StatusCode);
         var profile = await allowed.Content.ReadAsStringAsync();
         Assert.Contains("Local User", profile, StringComparison.Ordinal);
+        Assert.Contains("\"ownerKey\":\"user-1\"", profile, StringComparison.Ordinal);
         Assert.DoesNotContain("server-id-token", profile, StringComparison.Ordinal);
         Assert.DoesNotContain("server-access-token", profile, StringComparison.Ordinal);
         Assert.DoesNotContain("server-refresh-token", profile, StringComparison.Ordinal);

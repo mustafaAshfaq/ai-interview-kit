@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { InterviewItem, InterviewSection, Score } from './interviewData'
+import {
+  clearPrivateInterviewDraft,
+  createPrivateInterviewRecoveryExport,
+  readPrivateInterviewDraft,
+  writePrivateInterviewDraft,
+} from './privateInterviewDraft.mjs'
+import type { PrivateInterviewDraft } from './privateInterviewDraft.mjs'
 import './preview.css'
 
 interface Answer {
@@ -31,37 +38,72 @@ interface Props {
 
 const EMPTY_SECTIONS: InterviewSection[] = []
 
+interface InterviewConflict {
+  server: Interview
+  draft: PrivateInterviewDraft
+}
+
 function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
   const [interview, setInterview] = useState<Interview | null>(null)
+  const interviewRef = useRef<Interview | null>(null)
+  const [ownerKey, setOwnerKey] = useState('')
+  const [recoveryDraft, setRecoveryDraft] = useState<PrivateInterviewDraft | null>(null)
+  const [conflict, setConflict] = useState<InterviewConflict | null>(null)
+  const [storageError, setStorageError] = useState('')
   const [loadError, setLoadError] = useState('')
   const [saveError, setSaveError] = useState('')
   const [timerError, setTimerError] = useState('')
   const [saving, setSaving] = useState(false)
   const [timerBusy, setTimerBusy] = useState(false)
   const [dirty, setDirty] = useState(false)
+  const [showSignOutChoices, setShowSignOutChoices] = useState(false)
   const changeCounter = useRef(0)
+  const draftTimestamp = useRef('')
   const [timerAnchor, setTimerAnchor] = useState(0)
   const [timerClock, setTimerClock] = useState(0)
 
   useEffect(() => {
     let active = true
-    void fetch(`/bff/interviews/${interviewId}`, {
-      credentials: 'same-origin',
-      cache: 'no-store',
-    }).then(async (response) => {
-      if (!response.ok) throw new Error(response.status === 404
-        ? 'This interview is unavailable.'
-        : 'Could not load this interview.')
-      const loaded = await response.json() as Interview
-      if (active) {
+    async function loadInterview() {
+      try {
+        const identityResponse = await fetch('/bff/me', {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        })
+        if (!identityResponse.ok) throw new Error('Your sign-in could not be verified.')
+        const identity = await identityResponse.json() as { ownerKey: string }
+        if (!identity.ownerKey) throw new Error('Your account could not be identified for local recovery.')
+        const response = await fetch(`/bff/interviews/${interviewId}`, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        })
+        if (!response.ok) throw new Error(response.status === 404
+          ? 'This interview is unavailable.'
+          : 'Could not load this interview.')
+        const loaded = await response.json() as Interview
+        let draft: PrivateInterviewDraft | null = null
+        try {
+          draft = readPrivateInterviewDraft(localStorage, identity.ownerKey, interviewId)
+          draftTimestamp.current = draft?.updatedAt ?? ''
+        } catch (error) {
+          setStorageError(error instanceof Error
+            ? error.message
+            : 'The browser recovery draft could not be read.')
+        }
+        if (!active) return
+        setOwnerKey(identity.ownerKey)
+        setRecoveryDraft(draft)
         const anchor = performance.now()
         setTimerAnchor(anchor)
         setTimerClock(anchor)
+        interviewRef.current = loaded
         setInterview(loaded)
+      } catch (error) {
+        if (active) setLoadError(error instanceof Error ? error.message : 'Could not load this interview.')
       }
-    }).catch((error: unknown) => {
-      if (active) setLoadError(error instanceof Error ? error.message : 'Could not load this interview.')
-    })
+    }
+
+    void loadInterview()
 
     return () => { active = false }
   }, [interviewId])
@@ -73,9 +115,12 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
       setTimerClock(now)
       const elapsed = Math.floor(Math.max(0, now - timerAnchor) / 1000)
       if (elapsed >= interview.remainingSeconds) {
-        setInterview((current) => current
-          ? { ...current, remainingSeconds: 0, timerRunning: false }
-          : current)
+        const current = interviewRef.current
+        if (current) {
+          const expired = { ...current, remainingSeconds: 0, timerRunning: false }
+          interviewRef.current = expired
+          setInterview(expired)
+        }
       }
     }, 1000)
     return () => window.clearInterval(intervalId)
@@ -90,8 +135,71 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
   const activeItem = items[Math.max(activeIndex, 0)]
   const answers = interview?.answers ?? {}
 
-  const save = useCallback(async (next: Interview) => {
+  const toDraft = useCallback((snapshot: Interview): PrivateInterviewDraft => ({
+    ownerKey,
+    interviewId,
+    revision: snapshot.revision,
+    updatedAt: String(Math.max(
+      Date.now(),
+      (Number(draftTimestamp.current) || 0) + 1,
+    )),
+    candidateName: snapshot.candidateName,
+    interviewerName: snapshot.interviewerName,
+    activeItemId: snapshot.activeItemId,
+    answers: snapshot.answers,
+  }), [interviewId, ownerKey])
+
+  const persistDraft = useCallback((snapshot: Interview) => {
+    if (!ownerKey) return null
+    try {
+      const saved = writePrivateInterviewDraft(localStorage, toDraft(snapshot))
+      draftTimestamp.current = saved.updatedAt
+      setRecoveryDraft(saved)
+      setStorageError('')
+      return saved
+    } catch (error) {
+      setStorageError(error instanceof Error
+        ? `Browser recovery could not be saved: ${error.message}`
+        : 'Browser recovery could not be saved.')
+      return null
+    }
+  }, [ownerKey, toDraft])
+
+  const discardDraft = useCallback((expectedUpdatedAt: string) => {
+    if (!ownerKey) return false
+    try {
+      const removed = clearPrivateInterviewDraft(
+        localStorage,
+        ownerKey,
+        interviewId,
+        expectedUpdatedAt,
+      )
+      if (removed) {
+        draftTimestamp.current = ''
+        setRecoveryDraft(null)
+        setStorageError('')
+      } else {
+        const remaining = readPrivateInterviewDraft(localStorage, ownerKey, interviewId)
+        if (remaining) {
+          draftTimestamp.current = remaining.updatedAt
+          setRecoveryDraft(remaining)
+        } else {
+          draftTimestamp.current = ''
+          setRecoveryDraft(null)
+        }
+      }
+      return removed
+    } catch (error) {
+      setStorageError(error instanceof Error
+        ? `The browser recovery draft could not be cleared: ${error.message}`
+        : 'The browser recovery draft could not be cleared.')
+      return false
+    }
+  }, [interviewId, ownerKey])
+
+  const save = useCallback(async (next: Interview): Promise<boolean> => {
     const savedCounter = changeCounter.current
+    const savedDraftTimestamp = draftTimestamp.current
     setSaving(true)
     setSaveError('')
     try {
@@ -114,19 +222,49 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
         }),
       })
       if (response.status === 409) {
-        throw new Error('This interview changed elsewhere. Your unsaved edits remain here; reload only after copying them.')
+        const latestResponse = await fetch(`/bff/interviews/${interviewId}`, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        })
+        if (!latestResponse.ok) {
+          throw new Error('This interview changed elsewhere. The latest version could not be loaded; your local draft remains.')
+        }
+        const latest = await latestResponse.json() as Interview
+        let draft: PrivateInterviewDraft
+        try {
+          draft = readPrivateInterviewDraft(localStorage, ownerKey, interviewId) ?? toDraft(next)
+        } catch (error) {
+          setStorageError(error instanceof Error
+            ? `The local recovery record could not be compared: ${error.message}`
+            : 'The local recovery record could not be compared.')
+          draft = toDraft(next)
+        }
+        setConflict({ server: latest, draft })
+        setRecoveryDraft(draft)
+        throw new Error('This interview changed elsewhere. Compare both versions and choose which one to keep.')
       }
-      if (!response.ok) throw new Error('Could not save this interview. Your edits remain in this session.')
-      setInterview((current) => current
-        ? { ...current, revision: current.revision + 1 }
-        : current)
-      if (changeCounter.current === savedCounter) setDirty(false)
+      if (!response.ok) throw new Error('Could not save this interview. Your recovery draft remains on this device.')
+      const current = interviewRef.current
+      if (current) {
+        const acknowledged = { ...current, revision: next.revision + 1 }
+        interviewRef.current = acknowledged
+        setInterview(acknowledged)
+      }
+      if (changeCounter.current === savedCounter) {
+        discardDraft(savedDraftTimestamp)
+        setDirty(false)
+      } else if (current) {
+        const latestDraft = persistDraft({ ...current, revision: next.revision + 1 })
+        if (latestDraft) setRecoveryDraft(latestDraft)
+      }
+      return true
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : 'Could not save this interview. Your edits remain in this session.')
+      return false
     } finally {
       setSaving(false)
     }
-  }, [interviewId])
+  }, [discardDraft, interviewId, ownerKey, persistDraft, toDraft])
 
   async function toggleTimer() {
     if (!interview) return
@@ -150,9 +288,12 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
       const anchor = performance.now()
       setTimerAnchor(anchor)
       setTimerClock(anchor)
-      setInterview((current) => current
-        ? { ...current, ...timer }
-        : current)
+      const current = interviewRef.current
+      if (current) {
+        const updated = { ...current, ...timer }
+        interviewRef.current = updated
+        setInterview(updated)
+      }
     } catch (error) {
       setTimerError(error instanceof Error ? error.message : 'Could not update the interview timer.')
     } finally {
@@ -167,10 +308,15 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
   }, [interview, dirty, saving, saveError, save])
 
   function update(patch: Partial<Interview>) {
+    const current = interviewRef.current
+    if (!current || conflict) return
     changeCounter.current += 1
+    const updated = { ...current, ...patch }
+    interviewRef.current = updated
+    persistDraft(updated)
     setSaveError('')
     setDirty(true)
-    setInterview((current) => current ? { ...current, ...patch } : current)
+    setInterview(updated)
   }
 
   function updateAnswer(item: InterviewItem, patch: Partial<Answer>) {
@@ -189,6 +335,122 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
     const index = Math.min(items.length - 1, Math.max(0, activeIndex + offset))
     update({ activeItemId: items[index].id })
     window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  function recoverDraft() {
+    if (!interview || !recoveryDraft) return
+    if (recoveryDraft.revision !== interview.revision) {
+      setConflict({ server: interview, draft: recoveryDraft })
+      setSaveError('The server has newer edits. Compare both versions before choosing one.')
+      return
+    }
+    const recovered = {
+      ...interview,
+      candidateName: recoveryDraft.candidateName,
+      interviewerName: recoveryDraft.interviewerName,
+      activeItemId: recoveryDraft.activeItemId,
+      answers: recoveryDraft.answers,
+      revision: recoveryDraft.revision,
+    }
+    changeCounter.current += 1
+    interviewRef.current = recovered
+    setInterview(recovered)
+    setRecoveryDraft(null)
+    setDirty(true)
+  }
+
+  async function keepLocalDraft() {
+    if (!conflict) return
+    const next = {
+      ...conflict.server,
+      candidateName: conflict.draft.candidateName,
+      interviewerName: conflict.draft.interviewerName,
+      activeItemId: conflict.draft.activeItemId,
+      answers: conflict.draft.answers,
+      revision: conflict.server.revision,
+    }
+    const anchor = performance.now()
+    setTimerAnchor(anchor)
+    setTimerClock(anchor)
+    changeCounter.current += 1
+    interviewRef.current = next
+    setInterview(next)
+    setConflict(null)
+    setDirty(true)
+    setSaveError('')
+    persistDraft(next)
+    await save(next)
+  }
+
+  function keepServerVersion() {
+    if (!conflict) return
+    const updated = conflict.server
+    const anchor = performance.now()
+    setTimerAnchor(anchor)
+    setTimerClock(anchor)
+    interviewRef.current = updated
+    setInterview(updated)
+    setConflict(null)
+    setDirty(false)
+    setSaveError('')
+    discardDraft(conflict.draft.updatedAt)
+  }
+
+  function downloadRecoveryDraft(draft: PrivateInterviewDraft) {
+    const blob = new Blob([createPrivateInterviewRecoveryExport(draft)], {
+      type: 'application/json',
+    })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `interview-recovery-${draft.interviewId}.json`
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+
+  function beginSignOut() {
+    if (dirty || recoveryDraft || conflict) {
+      setShowSignOutChoices(true)
+      return
+    }
+    onSignOut()
+  }
+
+  async function saveAndSignOut() {
+    if (!interview || conflict) return
+    let next = interview
+    if (recoveryDraft && !dirty) {
+      next = {
+        ...interview,
+        candidateName: recoveryDraft.candidateName,
+        interviewerName: recoveryDraft.interviewerName,
+        activeItemId: recoveryDraft.activeItemId,
+        answers: recoveryDraft.answers,
+        revision: recoveryDraft.revision,
+      }
+      interviewRef.current = next
+      setInterview(next)
+      setDirty(true)
+    }
+    if (await save(next)) onSignOut()
+  }
+
+  function discardAndSignOut() {
+    const expected = draftTimestamp.current
+    if (expected && !discardDraft(expected)) {
+      setSaveError('The recovery draft changed and was not discarded.')
+      return
+    }
+    setDirty(false)
+    setShowSignOutChoices(false)
+    onSignOut()
+  }
+
+  function exportAndSignOut() {
+    if (!interview) return
+    downloadRecoveryDraft(recoveryDraft ?? toDraft(interview))
+    setShowSignOutChoices(false)
+    onSignOut()
   }
 
   if (loadError) {
@@ -266,14 +528,109 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
           </div>
           <button type="button" className="preview-secondary" onClick={onBack}>All interviews</button>
           <button type="button" className="preview-secondary" onClick={() => window.print()}>Print</button>
-          <button type="button" className="preview-secondary" onClick={onSignOut}>Sign out</button>
+          <button type="button" className="preview-secondary" onClick={beginSignOut}>Sign out</button>
         </div>
       </header>
 
       <div className="private-save-status" aria-live="polite">
-        {saveError ? <p role="alert">{saveError}</p> : <p>{saving ? 'Saving…' : `Saved · revision ${interview.revision}`}</p>}
+        {saveError
+          ? <p role="alert">{saveError}</p>
+          : <p>
+            {saving
+              ? 'Saving…'
+              : dirty
+                ? storageError
+                  ? 'Unsaved changes are still open.'
+                  : 'Unsaved changes are saved in browser recovery.'
+                : `Saved · revision ${interview.revision}`}
+          </p>}
+        {saveError && dirty && !conflict && (
+          <button type="button" className="preview-secondary" onClick={() => void save(interview)} disabled={saving}>
+            Retry save
+          </button>
+        )}
         {timerError && <p role="alert">{timerError}</p>}
+        {storageError && <p role="alert">{storageError}</p>}
+        <p>
+          Unsaved recovery drafts are stored unencrypted in this browser profile and can be read
+          by anyone with access to this device. Closing the browser, losing connectivity, or
+          session expiry does not delete the draft; it stays until saved or explicitly discarded.
+        </p>
       </div>
+
+      {recoveryDraft && !conflict && (
+        <section className="private-recovery" aria-labelledby="private-recovery-heading">
+          <h2 id="private-recovery-heading">Unsaved browser draft found</h2>
+          <p>
+            A draft for {recoveryDraft.candidateName} was saved {new Date(Number(recoveryDraft.updatedAt)).toLocaleString()}.
+            Review or export it before choosing which version to keep.
+          </p>
+          <button type="button" className="preview-secondary" onClick={recoverDraft}>Recover draft</button>
+          <button type="button" className="preview-secondary" onClick={() => downloadRecoveryDraft(recoveryDraft)}>
+            Export recovery copy
+          </button>
+          <button type="button" className="preview-secondary" onClick={() => discardDraft(recoveryDraft.updatedAt)}>
+            Discard draft and use server version
+          </button>
+        </section>
+      )}
+
+      {conflict && (
+        <section className="private-recovery" role="alert" aria-labelledby="private-conflict-heading">
+          <h2 id="private-conflict-heading">Resolve conflicting interview versions</h2>
+          <p>
+            Your draft is based on revision {conflict.draft.revision}; the server is at
+            {' '}revision {conflict.server.revision}. Compare the evidence below. Nothing will
+            be overwritten until you choose.
+          </p>
+          <details open>
+            <summary>Local draft · {conflict.draft.candidateName}</summary>
+            <p>
+              Interviewer: {conflict.draft.interviewerName || 'Not recorded'} ·
+              {' '}Active item: {conflict.draft.activeItemId}
+            </p>
+            <pre>{JSON.stringify(conflict.draft.answers, null, 2)}</pre>
+          </details>
+          <details>
+            <summary>Server version · {conflict.server.candidateName}</summary>
+            <p>
+              Interviewer: {conflict.server.interviewerName || 'Not recorded'} ·
+              {' '}Active item: {conflict.server.activeItemId}
+            </p>
+            <pre>{JSON.stringify(conflict.server.answers, null, 2)}</pre>
+          </details>
+          <button type="button" className="preview-secondary" onClick={() => void keepLocalDraft()} disabled={saving}>
+            Replace server with local draft
+          </button>
+          <button type="button" className="preview-secondary" onClick={keepServerVersion} disabled={saving}>
+            Use server version and discard draft
+          </button>
+        </section>
+      )}
+
+      {showSignOutChoices && (
+        <section className="private-recovery" role="dialog" aria-modal="true" aria-labelledby="private-signout-heading">
+          <h2 id="private-signout-heading">Unsaved interview work</h2>
+          <p>Before signing out, save the draft, export a recovery copy, or explicitly discard it.</p>
+          <button
+            type="button"
+            className="preview-secondary"
+            onClick={() => void saveAndSignOut()}
+            disabled={saving || Boolean(conflict)}
+          >
+            Save and sign out
+          </button>
+          <button type="button" className="preview-secondary" onClick={exportAndSignOut}>
+            Export recovery copy and sign out
+          </button>
+          <button type="button" className="preview-secondary" onClick={discardAndSignOut} disabled={saving}>
+            Discard draft and sign out
+          </button>
+          <button type="button" className="preview-secondary" onClick={() => setShowSignOutChoices(false)}>
+            Continue interview
+          </button>
+        </section>
+      )}
 
       <div className="private-interview-layout">
         <nav className="private-section-nav" aria-label="Interview questions">
@@ -286,6 +643,7 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
                   key={item.id}
                   aria-current={activeItem.id === item.id ? 'step' : undefined}
                   onClick={() => update({ activeItemId: item.id })}
+                  disabled={Boolean(conflict)}
                 >
                   {item.title}
                   {answers[item.id]?.score && <span> · {answers[item.id].score}/5</span>}
@@ -320,11 +678,12 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
                     key={score}
                     aria-pressed={answers[activeItem.id]?.score === score}
                     onClick={() => updateAnswer(activeItem, { score })}
+                    disabled={Boolean(conflict)}
                   >
                     {score} · {interview.template.scoreLabels[score]}
                   </button>
                 ))}
-                <button type="button" onClick={() => updateAnswer(activeItem, { score: null })}>Clear score</button>
+                <button type="button" onClick={() => updateAnswer(activeItem, { score: null })} disabled={Boolean(conflict)}>Clear score</button>
               </fieldset>
             </>
           )}
@@ -334,12 +693,13 @@ function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
               value={answers[activeItem.id]?.notes ?? ''}
               onChange={(event) => updateAnswer(activeItem, { notes: event.target.value })}
               rows={8}
+              disabled={Boolean(conflict)}
             />
           </label>
           <footer className="private-question-footer">
-            <button type="button" className="preview-secondary" onClick={() => move(-1)} disabled={activeIndex === 0}>Previous</button>
+            <button type="button" className="preview-secondary" onClick={() => move(-1)} disabled={activeIndex === 0 || Boolean(conflict)}>Previous</button>
             <span>{activeIndex + 1} of {items.length}</span>
-            <button type="button" className="preview-secondary" onClick={() => move(1)} disabled={activeIndex === items.length - 1}>Next</button>
+            <button type="button" className="preview-secondary" onClick={() => move(1)} disabled={activeIndex === items.length - 1 || Boolean(conflict)}>Next</button>
           </footer>
         </article>
       </div>
