@@ -6,7 +6,6 @@ using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Antiforgery;
-using Microsoft.AspNetCore.WebUtilities;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -17,6 +16,7 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpClient(
     nameof(KeycloakAuthorization),
     client => client.Timeout = TimeSpan.FromSeconds(5));
+builder.Services.AddHttpClient("KeycloakLogout", client => client.Timeout = TimeSpan.FromSeconds(5));
 builder.Services.AddScoped<IKeycloakAuthorization, KeycloakAuthorization>();
 builder.Services.AddAuthorization(options =>
 {
@@ -173,6 +173,8 @@ app.MapPost("/bff/logout", async (
     HttpContext context,
     IAntiforgery antiforgery,
     IConfiguration configuration,
+    IHttpClientFactory clients,
+    ILoggerFactory loggerFactory,
     string? returnUrl) =>
 {
     try
@@ -184,35 +186,52 @@ app.MapPost("/bff/logout", async (
         return Results.BadRequest(new { error = "A valid CSRF token is required." });
     }
 
-    await context.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+    var logger = loggerFactory.CreateLogger("KeycloakLogout");
+    var refreshToken = await context.GetTokenAsync("refresh_token");
+    var clientSecret = configuration["Authentication:ClientSecret"];
+    if (string.IsNullOrWhiteSpace(refreshToken) || string.IsNullOrWhiteSpace(clientSecret))
+    {
+        logger.LogWarning("Keycloak logout cannot proceed without a refresh token and client secret.");
+        return Results.Problem("Identity provider sign-out is unavailable; try again.", statusCode: 503);
+    }
+
     var authority = configuration["Authentication:Authority"]!.TrimEnd('/');
     var clientId = configuration["Authentication:ClientId"]!;
-    var logoutUrl = QueryHelpers.AddQueryString(
-        $"{authority}/protocol/openid-connect/logout",
-        new Dictionary<string, string?>
+    try
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{authority}/protocol/openid-connect/logout")
         {
-            ["client_id"] = clientId,
-            ["post_logout_redirect_uri"] = GetAbsoluteReturnUri(returnUrl, configuration),
-        });
-    return Results.Redirect(logoutUrl);
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["client_id"] = clientId,
+                ["client_secret"] = clientSecret,
+                ["refresh_token"] = refreshToken,
+            }),
+        };
+        using var response = await clients.CreateClient("KeycloakLogout").SendAsync(request, context.RequestAborted);
+        if (!response.IsSuccessStatusCode)
+        {
+            logger.LogWarning("Keycloak logout failed with status {Status}.", response.StatusCode);
+            return Results.Problem("Identity provider sign-out failed; try again.", statusCode: 503);
+        }
+    }
+    catch (HttpRequestException exception)
+    {
+        logger.LogWarning(exception, "Keycloak logout could not reach the provider.");
+        return Results.Problem("Identity provider sign-out is unavailable; try again.", statusCode: 503);
+    }
+    catch (OperationCanceledException) when (!context.RequestAborted.IsCancellationRequested)
+    {
+        logger.LogWarning("Keycloak logout timed out.");
+        return Results.Problem("Identity provider sign-out timed out; try again.", statusCode: 503);
+    }
+
+    await context.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+    return Results.Redirect(GetSafeReturnUri(returnUrl, configuration));
 }).RequireAuthorization();
 
 app.MapFallbackToFile("index.html").AllowAnonymous();
 app.Run();
-
-static string GetAbsoluteReturnUri(string? returnUrl, IConfiguration configuration)
-{
-    var safeReturnUrl = GetSafeReturnUri(returnUrl, configuration);
-    if (Uri.TryCreate(safeReturnUrl, UriKind.Absolute, out var absolute))
-    {
-        return absolute.ToString();
-    }
-
-    var origin = configuration.GetSection("Frontend:AllowedOrigins").Get<string[]>()
-        ?.FirstOrDefault(value => value.EndsWith(":5080", StringComparison.Ordinal))
-        ?? "http://127.0.0.1:5080";
-    return new Uri(new Uri(origin), safeReturnUrl).ToString();
-}
 
 static string GetSafeReturnUri(string? returnUrl, IConfiguration configuration)
 {

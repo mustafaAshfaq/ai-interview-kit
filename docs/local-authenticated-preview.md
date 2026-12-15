@@ -20,13 +20,13 @@ Requirements: Podman with `podman compose`, .NET 10 SDK, Node.js, and npm.
 
 3. Open `http://127.0.0.1:8080`, sign in as `local-admin` using the bootstrap
    password, and create the `interview-kit` realm. In Realm settings, disable
-   user registration.
+   user registration. In Realm settings > Sessions, set both **SSO Session
+   Idle** and **SSO Session Max** to 12 hours. Leave client session timeout
+   overrides unset so they inherit the realm settings.
 4. In the realm, create the realm role `interview-kit-user`. Create an OIDC
    client `interview-kit-bff` with client authentication and standard flow
    enabled; disable direct access grants. Add this redirect URI:
-   `http://127.0.0.1:5080/signin-oidc`. Add this post-logout redirect URI:
-   `http://127.0.0.1:5080/preview` and
-   `http://127.0.0.1:5173/preview`. Generate a client secret.
+   `http://127.0.0.1:5080/signin-oidc`. Generate a client secret.
 5. Create a second confidential OIDC client, `interview-kit-admin-api`, with
    service accounts enabled. Assign its service account the `view-users`,
    `query-users`, and `view-realm` client roles from `realm-management`.
@@ -73,8 +73,10 @@ to loopback, and the BFF rejects non-loopback peers. Vite also binds to
 `127.0.0.1`. The preview uses HTTP without TLS and must never be exposed to
 remote clients or used as a production deployment. The session cookie is
 HttpOnly and same-origin; OIDC tokens are held in a server-side ticket store.
-CSRF tokens are required for sign-out. Sessions have a fixed 12-hour maximum
-with no sliding/inactivity renewal.
+CSRF tokens are required for sign-out. The BFF ends the Keycloak session
+server-to-server before clearing its cookie; if Keycloak is unavailable,
+sign-out reports an error and can be retried. Sessions have a fixed 12-hour
+maximum with no sliding/inactivity renewal.
 
 Disabling a Keycloak account or removing its preview role blocks the next
 protected catalog request; the preview rechecks authorization every 30 seconds.
