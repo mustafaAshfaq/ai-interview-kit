@@ -26,13 +26,14 @@ public sealed class ServerSideTicketStore(
     public async Task RenewAsync(string key, AuthenticationTicket ticket)
     {
         var now = timeProvider.GetUtcNow();
-        if (GetExpiry(ticket, now) <= now)
+        var expiry = GetExpiry(ticket, now);
+        if (expiry <= now)
         {
             await RemoveAsync(key);
             return;
         }
 
-        ticket.Properties.ExpiresUtc = GetExpiry(ticket, now);
+        ticket.Properties.ExpiresUtc = expiry;
         await WriteAsync(key, ticket);
     }
 
@@ -56,13 +57,16 @@ public sealed class ServerSideTicketStore(
 
     public Task RemoveAsync(string key) => cache.RemoveAsync(KeyPrefix + key);
 
-    private DateTimeOffset GetExpiry(AuthenticationTicket ticket, DateTimeOffset now)
+    private static DateTimeOffset GetExpiry(AuthenticationTicket ticket, DateTimeOffset now)
     {
         var issuedAt = ticket.Properties.IssuedUtc ?? now;
         var absoluteExpiry = issuedAt + AbsoluteLifetime;
-        return ticket.Properties.ExpiresUtc is { } configuredExpiry
-            ? configuredExpiry < absoluteExpiry ? configuredExpiry : absoluteExpiry
-            : absoluteExpiry;
+        if (ticket.Properties.ExpiresUtc is { } configuredExpiry && configuredExpiry < absoluteExpiry)
+        {
+            return configuredExpiry;
+        }
+
+        return absoluteExpiry;
     }
 
     private Task WriteAsync(string key, AuthenticationTicket ticket)

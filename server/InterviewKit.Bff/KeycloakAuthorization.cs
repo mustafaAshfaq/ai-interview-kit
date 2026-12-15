@@ -72,7 +72,9 @@ public sealed class KeycloakAuthorization(
 
             client.DefaultRequestHeaders.Authorization =
                 new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token.AccessToken);
-            var userUrl = $"{authority.Replace($"/realms/{Uri.EscapeDataString(realm)}", "", StringComparison.Ordinal)}/admin/realms/{Uri.EscapeDataString(realm)}/users/{Uri.EscapeDataString(subject)}";
+            var escapedRealm = Uri.EscapeDataString(realm);
+            var adminBaseUrl = authority.Replace($"/realms/{escapedRealm}", "", StringComparison.Ordinal);
+            var userUrl = $"{adminBaseUrl}/admin/realms/{escapedRealm}/users/{Uri.EscapeDataString(subject)}";
             using var userResponse = await client.GetAsync(userUrl, cancellationToken);
             if (userResponse.StatusCode == HttpStatusCode.NotFound)
             {
@@ -92,7 +94,7 @@ public sealed class KeycloakAuthorization(
                 return AccessCheck.Denied;
             }
 
-            var rolesUrl = $"{authority.Replace($"/realms/{Uri.EscapeDataString(realm)}", "", StringComparison.Ordinal)}/admin/realms/{Uri.EscapeDataString(realm)}/users/{Uri.EscapeDataString(subject)}/role-mappings/realm";
+            var rolesUrl = $"{userUrl}/role-mappings/realm";
             using var rolesResponse = await client.GetAsync(rolesUrl, cancellationToken);
             if (!rolesResponse.IsSuccessStatusCode)
             {
