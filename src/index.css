@@ -1,0 +1,58 @@
+@import url('https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Fira+Sans:wght@400;500;600;700&display=swap');
+
+:root {
+  font-family: 'Fira Sans', system-ui, sans-serif;
+  color: #172033;
+  background: #f4f7fb;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --ink: #172033;
+  --paper: #f4f7fb;
+  --surface: #ffffff;
+  --cobalt: #2457d6;
+  --cobalt-dark: #193e9d;
+  --orange: #d85b18;
+  --mist: #dfe7f2;
+  --muted: #647087;
+  --green: #18794e;
+  --red: #b42318;
+  --amber: #a15c00;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+summary:focus-visible {
+  outline: 3px solid rgba(36, 87, 214, 0.35);
+  outline-offset: 3px;
+}
+
+::selection {
+  color: #fff;
+  background: var(--cobalt);
+}
