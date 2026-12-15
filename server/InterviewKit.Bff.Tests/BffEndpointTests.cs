@@ -51,6 +51,10 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
         factory.Authorization.Result = AccessCheck.Allowed;
         var allowed = await client.GetAsync("/bff/me");
         Assert.Equal(System.Net.HttpStatusCode.OK, allowed.StatusCode);
+        var profile = await allowed.Content.ReadAsStringAsync();
+        Assert.Contains("Local User", profile, StringComparison.Ordinal);
+        Assert.DoesNotContain("server-id-token", profile, StringComparison.Ordinal);
+        Assert.DoesNotContain("server-access-token", profile, StringComparison.Ordinal);
 
         factory.Authorization.Result = AccessCheck.Denied;
         var revoked = await client.GetAsync("/bff/me");
