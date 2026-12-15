@@ -1,10 +1,29 @@
 using System.Net;
 using InterviewKit.Bff;
+using Microsoft.AspNetCore.Http;
 
 namespace InterviewKit.Bff.Tests;
 
 public sealed class LoopbackOnlyTests
 {
+    [Fact]
+    public async Task MiddlewareRejectsNonLoopbackPeerBeforeCallingNext()
+    {
+        var nextCalled = false;
+        var middleware = new LoopbackOnlyMiddleware(_ =>
+        {
+            nextCalled = true;
+            return Task.CompletedTask;
+        });
+        var context = new DefaultHttpContext();
+        context.Connection.RemoteIpAddress = IPAddress.Parse("192.0.2.1");
+
+        await middleware.InvokeAsync(context);
+
+        Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
+        Assert.False(nextCalled);
+    }
+
     [Fact]
     public void RejectsUnknownPeerAddress()
     {
