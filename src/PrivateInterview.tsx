@@ -1,0 +1,278 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { InterviewItem, InterviewSection, Score } from './interviewData'
+import './preview.css'
+
+interface Answer {
+  notes: string
+  score: Score | null
+}
+
+interface Interview {
+  id: string
+  candidateName: string
+  interviewerName: string
+  activeItemId: string
+  remainingSeconds: number
+  revision: number
+  answers: Record<string, Answer>
+  template: {
+    version: string
+    scoreLabels: Record<Score, string>
+    sections: InterviewSection[]
+  }
+}
+
+interface Props {
+  interviewId: string
+  onBack: () => void
+  onSignOut: () => void
+}
+
+const EMPTY_SECTIONS: InterviewSection[] = []
+
+function PrivateInterview({ interviewId, onBack, onSignOut }: Props) {
+  const [interview, setInterview] = useState<Interview | null>(null)
+  const [loadError, setLoadError] = useState('')
+  const [saveError, setSaveError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [dirty, setDirty] = useState(false)
+  const changeCounter = useRef(0)
+
+  useEffect(() => {
+    let active = true
+    void fetch(`/bff/interviews/${interviewId}`, {
+      credentials: 'same-origin',
+      cache: 'no-store',
+    }).then(async (response) => {
+      if (!response.ok) throw new Error(response.status === 404
+        ? 'This interview is unavailable.'
+        : 'Could not load this interview.')
+      const loaded = await response.json() as Interview
+      if (active) setInterview(loaded)
+    }).catch((error: unknown) => {
+      if (active) setLoadError(error instanceof Error ? error.message : 'Could not load this interview.')
+    })
+
+    return () => { active = false }
+  }, [interviewId])
+
+  const sections = interview?.template.sections ?? EMPTY_SECTIONS
+  const items = useMemo(
+    () => sections.flatMap((section) => section.items),
+    [sections],
+  )
+  const activeIndex = items.findIndex((item) => item.id === interview?.activeItemId)
+  const activeItem = items[Math.max(activeIndex, 0)]
+  const answers = interview?.answers ?? {}
+
+  const save = useCallback(async (next: Interview) => {
+    const savedCounter = changeCounter.current
+    setSaving(true)
+    setSaveError('')
+    try {
+      const csrf = await fetch('/bff/csrf', { credentials: 'same-origin', cache: 'no-store' })
+      if (!csrf.ok) throw new Error('Could not prepare a secure save.')
+      const { requestToken } = await csrf.json() as { requestToken: string }
+      const response = await fetch(`/bff/interviews/${interviewId}`, {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-TOKEN': requestToken,
+        },
+        body: JSON.stringify({
+          candidateName: next.candidateName,
+          interviewerName: next.interviewerName,
+          activeItemId: next.activeItemId,
+          remainingSeconds: next.remainingSeconds,
+          expectedRevision: next.revision,
+          answers: next.answers,
+        }),
+      })
+      if (response.status === 409) {
+        throw new Error('This interview changed elsewhere. Your unsaved edits remain here; reload only after copying them.')
+      }
+      if (!response.ok) throw new Error('Could not save this interview. Your edits remain in this session.')
+      setInterview((current) => current
+        ? { ...current, revision: current.revision + 1 }
+        : current)
+      if (changeCounter.current === savedCounter) setDirty(false)
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : 'Could not save this interview. Your edits remain in this session.')
+    } finally {
+      setSaving(false)
+    }
+  }, [interviewId])
+
+  useEffect(() => {
+    if (!interview || !dirty || saving || saveError) return
+    const timerId = window.setTimeout(() => { void save(interview) }, 500)
+    return () => window.clearTimeout(timerId)
+  }, [interview, dirty, saving, saveError, save])
+
+  function update(patch: Partial<Interview>) {
+    changeCounter.current += 1
+    setSaveError('')
+    setDirty(true)
+    setInterview((current) => current ? { ...current, ...patch } : current)
+  }
+
+  function updateAnswer(item: InterviewItem, patch: Partial<Answer>) {
+    if (!interview) return
+    const current = interview.answers[item.id] ?? { notes: '', score: null }
+    update({
+      answers: {
+        ...interview.answers,
+        [item.id]: { ...current, ...patch },
+      },
+    })
+  }
+
+  function move(offset: number) {
+    if (!interview) return
+    const index = Math.min(items.length - 1, Math.max(0, activeIndex + offset))
+    update({ activeItemId: items[index].id })
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  if (loadError) {
+    return (
+      <main className="preview-shell">
+        <p role="alert">{loadError}</p>
+        <button type="button" className="preview-secondary" onClick={onBack}>Back to interviews</button>
+        <button type="button" className="preview-secondary" onClick={onSignOut}>Sign out</button>
+      </main>
+    )
+  }
+
+  if (!interview || !activeItem) {
+    return <main className="preview-shell"><p role="status">Loading interview…</p></main>
+  }
+
+  const activeSection = sections.find((section) => section.id === activeItem.sectionId)!
+  const scored = items.flatMap((item) => {
+    const score = answers[item.id]?.score
+    return score ? [{ item, score }] : []
+  })
+  const weightedAverage = scored.length
+    ? scored.reduce((sum, entry) => sum + entry.score * entry.item.weight, 0)
+      / scored.reduce((sum, entry) => sum + entry.item.weight, 0)
+    : 0
+  const requiredItems = items.filter((item) => !item.optional && item.kind !== 'decision')
+  const completion = requiredItems.length
+    ? Math.round(requiredItems.filter((item) => answers[item.id]?.score).length / requiredItems.length * 100)
+    : 0
+  const criticalSections = ['fundamentals', 'backend', 'frontend', 'ai', 'coding', 'design']
+    .map((id) => {
+      const section = sections.find((candidate) => candidate.id === id)
+      const scores = section?.items.flatMap((item) => {
+        const score = answers[item.id]?.score
+        return score ? [score] : []
+      }) ?? []
+      return { section, average: scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : undefined }
+    })
+    .filter((entry) => entry.average !== undefined && entry.average < 3)
+  const recommendation = completion < 70
+    ? 'Incomplete evidence'
+    : criticalSections.length
+      ? 'No hire'
+      : weightedAverage >= 4.2
+        ? 'Strong hire'
+        : weightedAverage >= 3.5
+          ? 'Hire'
+          : weightedAverage >= 3
+            ? 'Mixed / debrief'
+            : 'No hire'
+
+  return (
+    <main className="preview-shell private-interview">
+      <header className="preview-header">
+        <div>
+          <p className="preview-eyebrow">Private interview · Template {interview.template.version}</p>
+          <h1>{interview.candidateName}</h1>
+          {interview.interviewerName && <p>Interviewer: {interview.interviewerName}</p>}
+        </div>
+        <div className="private-actions">
+          <button type="button" className="preview-secondary" onClick={onBack}>All interviews</button>
+          <button type="button" className="preview-secondary" onClick={() => window.print()}>Print</button>
+          <button type="button" className="preview-secondary" onClick={onSignOut}>Sign out</button>
+        </div>
+      </header>
+
+      <div className="private-save-status" aria-live="polite">
+        {saveError ? <p role="alert">{saveError}</p> : <p>{saving ? 'Saving…' : `Saved · revision ${interview.revision}`}</p>}
+      </div>
+
+      <div className="private-interview-layout">
+        <nav className="private-section-nav" aria-label="Interview questions">
+          {sections.map((section) => (
+            <section key={section.id}>
+              <h2>{section.title}</h2>
+              {section.items.map((item) => (
+                <button
+                  type="button"
+                  key={item.id}
+                  aria-current={activeItem.id === item.id ? 'step' : undefined}
+                  onClick={() => update({ activeItemId: item.id })}
+                >
+                  {item.title}
+                  {answers[item.id]?.score && <span> · {answers[item.id].score}/5</span>}
+                </button>
+              ))}
+            </section>
+          ))}
+        </nav>
+
+        <article className="private-question">
+          <p className="question-meta">{activeSection.title} · {activeItem.kind}</p>
+          <h2>{activeItem.title}</h2>
+          {activeItem.kind === 'decision' ? (
+            <section className="private-recommendation">
+              <h3>Calculated recommendation: {recommendation}</h3>
+              <p>{scored.length ? `${weightedAverage.toFixed(1)} / 5 weighted score` : 'No scored evidence yet'}</p>
+              {criticalSections.length > 0 && (
+                <p>Critical gaps: {criticalSections.map((entry) => entry.section?.title).join(', ')}</p>
+              )}
+            </section>
+          ) : (
+            <>
+              <p className="private-prompt">{activeItem.prompt}</p>
+              {activeItem.code && <pre><code>{activeItem.code}</code></pre>}
+              <h3>Probe deeper</h3>
+              <ol>{activeItem.followUps.map((followUp) => <li key={followUp}>{followUp}</li>)}</ol>
+              <fieldset className="private-scores">
+                <legend>Evidence score</legend>
+                {([1, 2, 3, 4, 5] as Score[]).map((score) => (
+                  <button
+                    type="button"
+                    key={score}
+                    aria-pressed={answers[activeItem.id]?.score === score}
+                    onClick={() => updateAnswer(activeItem, { score })}
+                  >
+                    {score} · {interview.template.scoreLabels[score]}
+                  </button>
+                ))}
+                <button type="button" onClick={() => updateAnswer(activeItem, { score: null })}>Clear score</button>
+              </fieldset>
+            </>
+          )}
+          <label className="private-notes">
+            Interview evidence and quotes
+            <textarea
+              value={answers[activeItem.id]?.notes ?? ''}
+              onChange={(event) => updateAnswer(activeItem, { notes: event.target.value })}
+              rows={8}
+            />
+          </label>
+          <footer className="private-question-footer">
+            <button type="button" className="preview-secondary" onClick={() => move(-1)} disabled={activeIndex === 0}>Previous</button>
+            <span>{activeIndex + 1} of {items.length}</span>
+            <button type="button" className="preview-secondary" onClick={() => move(1)} disabled={activeIndex === items.length - 1}>Next</button>
+          </footer>
+        </article>
+      </div>
+    </main>
+  )
+}
+
+export default PrivateInterview

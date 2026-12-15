@@ -33,5 +33,22 @@ services:
       postgres:
         condition: service_healthy
 
+  interviews-postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: interviews
+      POSTGRES_USER: interview_kit
+      POSTGRES_PASSWORD: ${INTERVIEW_DB_PASSWORD:?Set INTERVIEW_DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - interview-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
 volumes:
   keycloak-data:
+  interview-data:

@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "test": "node --test",
+    "export:interview-template": "node scripts/export-interview-template.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

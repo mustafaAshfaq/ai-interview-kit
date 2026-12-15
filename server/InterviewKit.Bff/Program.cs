@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Antiforgery;
+using Npgsql;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -13,6 +14,20 @@ builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 5
 builder.Services.AddDataProtection();
 builder.Services.AddDistributedMemoryCache();
 builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<InterviewCatalog>();
+builder.Services.AddSingleton<NpgsqlDataSource>(serviceProvider =>
+{
+    var connectionString = serviceProvider.GetRequiredService<IConfiguration>()
+        .GetConnectionString("Interviews");
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException(
+            "ConnectionStrings:Interviews must be configured before private interviews can be used.");
+    }
+
+    return NpgsqlDataSource.Create(connectionString);
+});
+builder.Services.AddSingleton<IInterviewRepository, PostgresInterviewRepository>();
 builder.Services.AddHttpClient(
     nameof(KeycloakAuthorization),
     client => client.Timeout = TimeSpan.FromSeconds(5));
@@ -230,8 +245,157 @@ app.MapPost("/bff/logout", async (
     return Results.Redirect(GetSafeReturnUri(returnUrl, configuration));
 }).RequireAuthorization();
 
+app.MapGet("/bff/interviews", async (
+    ClaimsPrincipal user,
+    IInterviewRepository interviews,
+    CancellationToken cancellationToken) =>
+{
+    var ownerId = GetOwnerId(user);
+    return ownerId is null
+        ? Results.Unauthorized()
+        : Results.Ok(await interviews.ListAsync(ownerId, cancellationToken));
+}).RequireAuthorization("CurrentAuthorizedUser");
+
+app.MapPost("/bff/interviews", async (
+    HttpContext context,
+    CreateInterviewRequest request,
+    IAntiforgery antiforgery,
+    IInterviewRepository interviews,
+    CancellationToken cancellationToken) =>
+{
+    if (!await HasValidCsrfToken(context, antiforgery))
+    {
+        return Results.BadRequest(new { error = "A valid CSRF token is required." });
+    }
+
+    var ownerId = GetOwnerId(context.User);
+    var candidateName = request.CandidateName?.Trim();
+    var interviewerName = request.InterviewerName?.Trim() ?? string.Empty;
+    if (ownerId is null)
+    {
+        return Results.Unauthorized();
+    }
+
+    if (string.IsNullOrWhiteSpace(candidateName) || candidateName.Length > 200
+        || interviewerName.Length > 200)
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (string.IsNullOrWhiteSpace(candidateName) || candidateName.Length > 200)
+        {
+            errors["candidateName"] = ["Candidate name is required and must be 200 characters or fewer."];
+        }
+
+        if (interviewerName.Length > 200)
+        {
+            errors["interviewerName"] = ["Interviewer name must be 200 characters or fewer."];
+        }
+
+        return Results.ValidationProblem(errors);
+    }
+
+    var created = await interviews.CreateAsync(ownerId, candidateName, interviewerName, cancellationToken);
+    return Results.Created($"/bff/interviews/{created.Id}", created);
+}).RequireAuthorization("CurrentAuthorizedUser");
+
+app.MapGet("/bff/interviews/{id:guid}", async (
+    Guid id,
+    ClaimsPrincipal user,
+    IInterviewRepository interviews,
+    CancellationToken cancellationToken) =>
+{
+    var ownerId = GetOwnerId(user);
+    if (ownerId is null)
+    {
+        return Results.Unauthorized();
+    }
+
+    var interview = await interviews.GetAsync(id, ownerId, cancellationToken);
+    return interview is null ? Results.NotFound() : Results.Ok(interview);
+}).RequireAuthorization("CurrentAuthorizedUser");
+
+app.MapPut("/bff/interviews/{id:guid}", async (
+    Guid id,
+    HttpContext context,
+    SaveInterviewRequest request,
+    IAntiforgery antiforgery,
+    InterviewCatalog catalog,
+    IInterviewRepository interviews,
+    CancellationToken cancellationToken) =>
+{
+    if (!await HasValidCsrfToken(context, antiforgery))
+    {
+        return Results.BadRequest(new { error = "A valid CSRF token is required." });
+    }
+
+    var ownerId = GetOwnerId(context.User);
+    var candidateName = request.CandidateName?.Trim();
+    var interviewerName = request.InterviewerName?.Trim() ?? string.Empty;
+    if (ownerId is null)
+    {
+        return Results.Unauthorized();
+    }
+
+    var existing = await interviews.GetAsync(id, ownerId, cancellationToken);
+    if (existing is null)
+    {
+        return Results.NotFound();
+    }
+
+    if (string.IsNullOrWhiteSpace(candidateName) || candidateName.Length > 200
+        || interviewerName.Length > 200
+        || request.ActiveItemId is null
+        || !catalog.ContainsItem(existing.TemplateVersion, request.ActiveItemId)
+        || request.RemainingSeconds is < 0 or > 3600
+        || request.ExpectedRevision < 1
+        || request.Answers is null
+        || request.Answers.Any(answer =>
+            !catalog.ContainsItem(existing.TemplateVersion, answer.Key)
+            || answer.Value is null
+            || answer.Value.Notes is null
+            || answer.Value.Score is < 1 or > 5))
+    {
+        return Results.BadRequest(new { error = "The interview update is invalid." });
+    }
+
+    var normalized = request with
+    {
+        CandidateName = candidateName,
+        InterviewerName = interviewerName,
+    };
+    var result = await interviews.UpdateAsync(id, ownerId, normalized, cancellationToken);
+    return result switch
+    {
+        InterviewUpdateResult.Updated => Results.NoContent(),
+        InterviewUpdateResult.NotFound => Results.NotFound(),
+        InterviewUpdateResult.Conflict => Results.Conflict(new
+        {
+            error = "This interview changed elsewhere. Your edits have not been saved.",
+        }),
+        _ => throw new InvalidOperationException("The interview update result is unknown."),
+    };
+}).RequireAuthorization("CurrentAuthorizedUser");
+
 app.MapFallbackToFile("index.html").AllowAnonymous();
 app.Run();
+
+static string? GetOwnerId(ClaimsPrincipal user)
+{
+    var subject = user.FindFirst("sub")?.Value;
+    return string.IsNullOrWhiteSpace(subject) ? null : subject;
+}
+
+static async Task<bool> HasValidCsrfToken(HttpContext context, IAntiforgery antiforgery)
+{
+    try
+    {
+        await antiforgery.ValidateRequestAsync(context);
+        return true;
+    }
+    catch (AntiforgeryValidationException)
+    {
+        return false;
+    }
+}
 
 static string GetSafeReturnUri(string? returnUrl, IConfiguration configuration)
 {
@@ -262,6 +426,8 @@ static string GetSafeReturnUri(string? returnUrl, IConfiguration configuration)
 static bool IsAllowedPath(string path) =>
     path.Equals("/", StringComparison.Ordinal)
     || path.Equals("/preview", StringComparison.Ordinal)
-    || path.Equals("/preview/", StringComparison.Ordinal);
+    || path.Equals("/preview/", StringComparison.Ordinal)
+    || (path.StartsWith("/preview/interview/", StringComparison.Ordinal)
+        && Guid.TryParse(path["/preview/interview/".Length..], out _));
 
 public partial class Program;

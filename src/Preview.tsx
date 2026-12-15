@@ -1,14 +1,28 @@
-import { useEffect, useState } from 'react'
-import { interviewSections } from './interviewData'
+import { useEffect, useState, type FormEvent } from 'react'
 import './preview.css'
 
 type PreviewUser = { name: string }
+type InterviewSummary = {
+  id: string
+  candidateName: string
+  interviewerName: string
+  startedAt: string
+  templateVersion: string
+  revision: number
+}
 
 function Preview() {
   const [user, setUser] = useState<PreviewUser | null>(null)
+  const [interviews, setInterviews] = useState<InterviewSummary[]>([])
   const [status, setStatus] = useState<
     'loading' | 'anonymous' | 'denied' | 'ready' | 'unavailable'
   >('loading')
+  const [listError, setListError] = useState('')
+  const [candidateName, setCandidateName] = useState('')
+  const [interviewerName, setInterviewerName] = useState('')
+  const [creating, setCreating] = useState(false)
+
+  const returnUrl = `${window.location.origin}${window.location.pathname}`
 
   useEffect(() => {
     let active = true
@@ -28,6 +42,17 @@ function Preview() {
         } else if (response.ok) {
           setUser(await response.json() as PreviewUser)
           setStatus('ready')
+          const list = await fetch('/bff/interviews', {
+            credentials: 'same-origin',
+            cache: 'no-store',
+          })
+          if (!active) return
+          if (!list.ok) {
+            setListError('Interview storage is unavailable. No interview was changed.')
+          } else {
+            setInterviews(await list.json() as InterviewSummary[])
+            setListError('')
+          }
         } else {
           setStatus('unavailable')
         }
@@ -45,8 +70,7 @@ function Preview() {
   }, [])
 
   function signIn() {
-    const returnUrl = encodeURIComponent(`${window.location.origin}/preview`)
-    window.location.assign(`/bff/login?returnUrl=${returnUrl}`)
+    window.location.assign(`/bff/login?returnUrl=${encodeURIComponent(returnUrl)}`)
   }
 
   async function signOut() {
@@ -60,7 +84,7 @@ function Preview() {
       const { requestToken } = await response.json() as { requestToken: string }
       const form = document.createElement('form')
       form.method = 'post'
-      form.action = `/bff/logout?returnUrl=${encodeURIComponent(`${window.location.origin}/preview`)}`
+      form.action = `/bff/logout?returnUrl=${encodeURIComponent(returnUrl)}`
       const token = document.createElement('input')
       token.type = 'hidden'
       token.name = '__RequestVerificationToken'
@@ -70,6 +94,34 @@ function Preview() {
       form.submit()
     } catch {
       setStatus('unavailable')
+    }
+  }
+
+  async function createInterview(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setCreating(true)
+    setListError('')
+    try {
+      const csrf = await fetch('/bff/csrf', { credentials: 'same-origin', cache: 'no-store' })
+      if (!csrf.ok) throw new Error('Could not prepare a secure interview creation request.')
+      const { requestToken } = await csrf.json() as { requestToken: string }
+      const response = await fetch('/bff/interviews', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-TOKEN': requestToken,
+        },
+        body: JSON.stringify({ candidateName, interviewerName }),
+      })
+      if (!response.ok) throw new Error(response.status === 400
+        ? 'Enter a candidate name and keep names within 200 characters.'
+        : 'Could not create the interview. Your existing interviews are unchanged.')
+      const created = await response.json() as { id: string }
+      window.location.assign(`/preview/interview/${created.id}`)
+    } catch (error) {
+      setListError(error instanceof Error ? error.message : 'Could not create the interview.')
+      setCreating(false)
     }
   }
 
@@ -86,7 +138,7 @@ function Preview() {
       {status === 'loading' && <p role="status">Checking your sign-in…</p>}
       {status === 'anonymous' && (
         <section className="preview-card">
-          <h2>Sign in to view the question catalog</h2>
+          <h2>Sign in to access private interviews</h2>
           <p>Access is granted only to accounts explicitly authorized by a Keycloak administrator.</p>
           <button type="button" onClick={signIn}>Sign in</button>
         </section>
@@ -114,25 +166,53 @@ function Preview() {
             <p>Signed in as <strong>{user?.name}</strong></p>
             <button type="button" className="preview-secondary" onClick={signOut}>Sign out</button>
           </div>
-          <section aria-label="Current question catalog" className="preview-catalog">
-            <h2>Current question catalog</h2>
-            {interviewSections.map((section) => (
-              <details key={section.id}>
-                <summary>{section.title} <span>{section.items.length} prompts</span></summary>
-                <ol>
-                  {section.items.map((item) => (
-                    <li key={item.id}>
-                      <h3>{item.title}</h3>
-                      <p>{item.prompt}</p>
-                    </li>
-                  ))}
-                </ol>
-              </details>
-            ))}
+          <section className="private-list">
+            <div className="private-list-heading">
+              <div>
+                <h2>Your private interviews</h2>
+                <p>Only you can view and update these interviews.</p>
+              </div>
+            </div>
+            {listError && <p role="alert">{listError}</p>}
+            <form className="private-create" onSubmit={(event) => void createInterview(event)}>
+              <label>
+                Candidate name
+                <input
+                  required
+                  maxLength={200}
+                  value={candidateName}
+                  onChange={(event) => setCandidateName(event.target.value)}
+                />
+              </label>
+              <label>
+                Interviewer
+                <input
+                  maxLength={200}
+                  value={interviewerName}
+                  onChange={(event) => setInterviewerName(event.target.value)}
+                />
+              </label>
+              <button type="submit" className="preview-secondary" disabled={creating}>Start new interview</button>
+            </form>
+            {interviews.length === 0 ? (
+              <p>No interviews yet. Starting one will not change your browser interview.</p>
+            ) : (
+              <ul className="private-interview-list">
+                {interviews.map((interview) => (
+                  <li key={interview.id}>
+                    <a href={`/preview/interview/${interview.id}`}>
+                      <strong>{interview.candidateName}</strong>
+                      <span>
+                        {interview.interviewerName ? ` · ${interview.interviewerName}` : ''}
+                        {' · '}{new Date(interview.startedAt).toLocaleString()}
+                        {' · '}Template {interview.templateVersion}
+                      </span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
-          <p className="preview-notice">
-            Preview only. Use synthetic data; this path does not save interview notes.
-          </p>
         </>
       )}
     </main>

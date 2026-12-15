@@ -1,0 +1,457 @@
+using System.Data;
+using System.Reflection;
+using System.Text.Json;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace InterviewKit.Bff;
+
+public sealed class InterviewCatalog
+{
+    private readonly Dictionary<string, JsonElement> snapshots = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<string, string>> itemJsonByVersion =
+        new(StringComparer.Ordinal);
+
+    public InterviewCatalog()
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        foreach (var resourceName in assembly.GetManifestResourceNames()
+                     .Where(name => name.StartsWith("InterviewKit.Bff.catalog-v", StringComparison.Ordinal)
+                         && name.EndsWith(".json", StringComparison.Ordinal)))
+        {
+            using var stream = assembly.GetManifestResourceStream(resourceName)
+                ?? throw new InvalidOperationException($"Template resource '{resourceName}' is missing.");
+            using var document = JsonDocument.Parse(stream);
+            var snapshot = document.RootElement.Clone();
+            var version = snapshot.GetProperty("version").GetString()
+                ?? throw new InvalidOperationException($"Template resource '{resourceName}' has no version.");
+            if (!resourceName.EndsWith($"catalog-{version}.json", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Template resource '{resourceName}' has an invalid filename.");
+            }
+
+            var items = snapshot.GetProperty("sections").EnumerateArray()
+                .SelectMany(section => section.GetProperty("items").EnumerateArray())
+                .ToDictionary(item => item.GetProperty("id").GetString()!, item => item.GetRawText());
+            snapshots.Add(version, snapshot);
+            itemJsonByVersion.Add(version, items);
+        }
+
+        if (snapshots.Count == 0)
+        {
+            throw new InvalidOperationException("The interview template catalog is missing.");
+        }
+
+        Version = snapshots.Keys.OrderBy(ParseVersion).Last();
+    }
+
+    public string Version { get; }
+    public IEnumerable<string> Versions => snapshots.Keys;
+    public string FirstItemId => GetFirstItemId(Version);
+    public JsonElement Snapshot => GetSnapshot(Version);
+
+    public string GetFirstItemId(string version) =>
+        GetSnapshot(version).GetProperty("sections")[0].GetProperty("items")[0]
+            .GetProperty("id").GetString()
+        ?? throw new InvalidOperationException($"Template '{version}' has no starting item.");
+
+    public JsonElement GetSnapshot(string version) => snapshots[version];
+    public IEnumerable<KeyValuePair<string, string>> GetItems(string version) =>
+        itemJsonByVersion[version];
+    public bool ContainsItem(string version, string itemId) =>
+        itemJsonByVersion.TryGetValue(version, out var items) && items.ContainsKey(itemId);
+    public string GetItemJson(string version, string itemId) => itemJsonByVersion[version][itemId];
+
+    private static int ParseVersion(string version) =>
+        int.TryParse(version.AsSpan(1), out var number)
+            ? number
+            : throw new InvalidOperationException($"Template version '{version}' is invalid.");
+}
+
+public sealed record InterviewAnswer(string Notes, int? Score);
+
+public sealed record InterviewListItem(
+    Guid Id,
+    string CandidateName,
+    string InterviewerName,
+    DateTimeOffset StartedAt,
+    string TemplateVersion,
+    long Revision);
+
+public sealed record InterviewDetails(
+    Guid Id,
+    string CandidateName,
+    string InterviewerName,
+    DateTimeOffset StartedAt,
+    string TemplateVersion,
+    string ActiveItemId,
+    int RemainingSeconds,
+    long Revision,
+    Dictionary<string, InterviewAnswer> Answers,
+    JsonElement Template);
+
+public sealed record CreateInterviewRequest(string? CandidateName, string? InterviewerName);
+
+public sealed record SaveInterviewRequest(
+    string? CandidateName,
+    string? InterviewerName,
+    string? ActiveItemId,
+    int RemainingSeconds,
+    long ExpectedRevision,
+    Dictionary<string, InterviewAnswer>? Answers);
+
+public enum InterviewUpdateResult
+{
+    Updated,
+    NotFound,
+    Conflict,
+}
+
+public interface IInterviewRepository
+{
+    Task<IReadOnlyList<InterviewListItem>> ListAsync(string ownerId, CancellationToken cancellationToken);
+    Task<InterviewDetails?> GetAsync(Guid id, string ownerId, CancellationToken cancellationToken);
+    Task<InterviewDetails> CreateAsync(
+        string ownerId,
+        string candidateName,
+        string interviewerName,
+        CancellationToken cancellationToken);
+    Task<InterviewUpdateResult> UpdateAsync(
+        Guid id,
+        string ownerId,
+        SaveInterviewRequest request,
+        CancellationToken cancellationToken);
+}
+
+public sealed class PostgresInterviewRepository(
+    NpgsqlDataSource dataSource,
+    InterviewCatalog catalog) : IInterviewRepository
+{
+    private readonly SemaphoreSlim initializationLock = new(1, 1);
+    private bool initialized;
+
+    public async Task<IReadOnlyList<InterviewListItem>> ListAsync(
+        string ownerId,
+        CancellationToken cancellationToken)
+    {
+        await EnsureInitializedAsync(cancellationToken);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT id, candidate_name, interviewer_name, started_at, template_version, revision
+            FROM interviews
+            WHERE owner_id = @owner_id
+            ORDER BY started_at DESC, id
+            """,
+            connection);
+        command.Parameters.AddWithValue("owner_id", ownerId);
+        var interviews = new List<InterviewListItem>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            interviews.Add(new InterviewListItem(
+                reader.GetGuid(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetFieldValue<DateTimeOffset>(3),
+                reader.GetString(4),
+                reader.GetInt64(5)));
+        }
+
+        return interviews;
+    }
+
+    public async Task<InterviewDetails?> GetAsync(
+        Guid id,
+        string ownerId,
+        CancellationToken cancellationToken)
+    {
+        await EnsureInitializedAsync(cancellationToken);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT i.id, i.candidate_name, i.interviewer_name, i.started_at,
+                   i.template_version, i.active_item_id, i.remaining_seconds, i.revision,
+                   t.snapshot
+            FROM interviews i
+            JOIN interview_templates t USING (template_version)
+            WHERE i.id = @id AND i.owner_id = @owner_id
+            """,
+            connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("owner_id", ownerId);
+
+        InterviewDetails? interview;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return null;
+            }
+
+            using var template = JsonDocument.Parse(reader.GetString(8));
+            interview = new InterviewDetails(
+                reader.GetGuid(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetFieldValue<DateTimeOffset>(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetInt32(6),
+                reader.GetInt64(7),
+                new Dictionary<string, InterviewAnswer>(StringComparer.Ordinal),
+                template.RootElement.Clone());
+        }
+
+        await using var evidenceCommand = new NpgsqlCommand(
+            """
+            SELECT item_id, notes, score
+            FROM interview_evidence
+            WHERE interview_id = @id
+            """,
+            connection);
+        evidenceCommand.Parameters.AddWithValue("id", id);
+        await using var evidenceReader = await evidenceCommand.ExecuteReaderAsync(cancellationToken);
+        var answers = new Dictionary<string, InterviewAnswer>(StringComparer.Ordinal);
+        while (await evidenceReader.ReadAsync(cancellationToken))
+        {
+            answers.Add(
+                evidenceReader.GetString(0),
+                new InterviewAnswer(
+                    evidenceReader.GetString(1),
+                    evidenceReader.IsDBNull(2) ? null : evidenceReader.GetInt16(2)));
+        }
+
+        return interview with { Answers = answers };
+    }
+
+    public async Task<InterviewDetails> CreateAsync(
+        string ownerId,
+        string candidateName,
+        string interviewerName,
+        CancellationToken cancellationToken)
+    {
+        await EnsureInitializedAsync(cancellationToken);
+        var id = Guid.NewGuid();
+        var startedAt = DateTimeOffset.UtcNow;
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            """
+            INSERT INTO interviews
+                (id, owner_id, template_version, candidate_name, interviewer_name,
+                 started_at, active_item_id)
+            VALUES
+                (@id, @owner_id, @template_version, @candidate_name, @interviewer_name,
+                 @started_at, @active_item_id)
+            """,
+            connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("owner_id", ownerId);
+        command.Parameters.AddWithValue("template_version", catalog.Version);
+        command.Parameters.AddWithValue("candidate_name", candidateName);
+        command.Parameters.AddWithValue("interviewer_name", interviewerName);
+        command.Parameters.AddWithValue("started_at", startedAt);
+        command.Parameters.AddWithValue("active_item_id", catalog.FirstItemId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        return new InterviewDetails(
+            id,
+            candidateName,
+            interviewerName,
+            startedAt,
+            catalog.Version,
+            catalog.FirstItemId,
+            3600,
+            1,
+            new Dictionary<string, InterviewAnswer>(StringComparer.Ordinal),
+            catalog.Snapshot);
+    }
+
+    public async Task<InterviewUpdateResult> UpdateAsync(
+        Guid id,
+        string ownerId,
+        SaveInterviewRequest request,
+        CancellationToken cancellationToken)
+    {
+        await EnsureInitializedAsync(cancellationToken);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted,
+            cancellationToken);
+        await using var command = new NpgsqlCommand(
+            """
+            UPDATE interviews
+            SET candidate_name = @candidate_name,
+                interviewer_name = @interviewer_name,
+                active_item_id = @active_item_id,
+                remaining_seconds = @remaining_seconds,
+                revision = revision + 1
+            WHERE id = @id AND owner_id = @owner_id AND revision = @expected_revision
+            RETURNING revision
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue("candidate_name", request.CandidateName!);
+        command.Parameters.AddWithValue("interviewer_name", request.InterviewerName!);
+        command.Parameters.AddWithValue("active_item_id", request.ActiveItemId!);
+        command.Parameters.AddWithValue("remaining_seconds", request.RemainingSeconds);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("owner_id", ownerId);
+        command.Parameters.AddWithValue("expected_revision", request.ExpectedRevision);
+        var revision = await command.ExecuteScalarAsync(cancellationToken);
+        if (revision is null)
+        {
+            await using var check = new NpgsqlCommand(
+                "SELECT 1 FROM interviews WHERE id = @id AND owner_id = @owner_id",
+                connection,
+                transaction);
+            check.Parameters.AddWithValue("id", id);
+            check.Parameters.AddWithValue("owner_id", ownerId);
+            var exists = await check.ExecuteScalarAsync(cancellationToken);
+            await transaction.RollbackAsync(cancellationToken);
+            return exists is null ? InterviewUpdateResult.NotFound : InterviewUpdateResult.Conflict;
+        }
+
+        await using (var delete = new NpgsqlCommand(
+            "DELETE FROM interview_evidence WHERE interview_id = @id",
+            connection,
+            transaction))
+        {
+            delete.Parameters.AddWithValue("id", id);
+            await delete.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        foreach (var (itemId, answer) in request.Answers!)
+        {
+            await using var insert = new NpgsqlCommand(
+                """
+                INSERT INTO interview_evidence
+                    (interview_id, template_version, item_id, notes, score)
+                SELECT @id, template_version, @item_id, @notes, @score
+                FROM interviews WHERE id = @id AND owner_id = @owner_id
+                """,
+                connection,
+                transaction);
+            insert.Parameters.AddWithValue("id", id);
+            insert.Parameters.AddWithValue("owner_id", ownerId);
+            insert.Parameters.AddWithValue("item_id", itemId);
+            insert.Parameters.AddWithValue("notes", answer.Notes);
+            insert.Parameters.AddWithValue(
+                "score",
+                answer.Score is null ? DBNull.Value : answer.Score.Value);
+            await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return InterviewUpdateResult.Updated;
+    }
+
+    private async Task EnsureInitializedAsync(CancellationToken cancellationToken)
+    {
+        if (initialized)
+        {
+            return;
+        }
+
+        await initializationLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (initialized)
+            {
+                return;
+            }
+
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await using (var lockCommand = new NpgsqlCommand(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version integer PRIMARY KEY,
+                    applied_at timestamptz NOT NULL DEFAULT now()
+                );
+                """,
+                connection,
+                transaction))
+            {
+                await lockCommand.ExecuteNonQueryAsync(cancellationToken);
+            }
+            await using (var advisoryLock = new NpgsqlCommand(
+                "SELECT pg_advisory_xact_lock(783210, 1)",
+                connection,
+                transaction))
+            {
+                await advisoryLock.ExecuteScalarAsync(cancellationToken);
+            }
+
+            await using var migrationCheck = new NpgsqlCommand(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 1)",
+                connection,
+                transaction);
+            var migrationApplied = (bool)(await migrationCheck.ExecuteScalarAsync(cancellationToken))!;
+            if (!migrationApplied)
+            {
+                await using (var migration = new NpgsqlCommand(
+                    ReadResource("InterviewKit.Bff.Migrations.001_initial.sql"),
+                    connection,
+                    transaction))
+                {
+                    await migration.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                await using var markMigration = new NpgsqlCommand(
+                    "INSERT INTO schema_migrations (version) VALUES (1)",
+                    connection,
+                    transaction);
+                await markMigration.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            foreach (var version in catalog.Versions)
+            {
+                var versionSnapshot = catalog.GetSnapshot(version).GetRawText();
+                await using (var template = new NpgsqlCommand(
+                    """
+                    INSERT INTO interview_templates (template_version, snapshot)
+                    VALUES (@version, @snapshot)
+                    ON CONFLICT (template_version) DO NOTHING
+                    """,
+                    connection,
+                    transaction))
+                {
+                    template.Parameters.AddWithValue("version", version);
+                    template.Parameters.Add("snapshot", NpgsqlDbType.Jsonb).Value = versionSnapshot;
+                    await template.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                foreach (var (itemId, itemJson) in catalog.GetItems(version))
+                {
+                    await using var item = new NpgsqlCommand(
+                        """
+                        INSERT INTO interview_template_items (template_version, item_id, item)
+                        VALUES (@version, @item_id, @item)
+                        ON CONFLICT (template_version, item_id) DO NOTHING
+                        """,
+                        connection,
+                        transaction);
+                    item.Parameters.AddWithValue("version", version);
+                    item.Parameters.AddWithValue("item_id", itemId);
+                    item.Parameters.Add("item", NpgsqlDbType.Jsonb).Value = itemJson;
+                    await item.ExecuteNonQueryAsync(cancellationToken);
+                }
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+            initialized = true;
+        }
+        finally
+        {
+            initializationLock.Release();
+        }
+    }
+
+    private static string ReadResource(string resourceName)
+    {
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName)
+            ?? throw new InvalidOperationException($"Required resource '{resourceName}' is missing.");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+}

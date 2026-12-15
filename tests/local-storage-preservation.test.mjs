@@ -12,9 +12,10 @@ test('authenticated preview leaves existing browser interview storage untouched'
   assert.match(app, /localStorage\.removeItem\(STORAGE_KEY\)/)
   assert.doesNotMatch(preview, /localStorage/)
   assert.match(entry, /window\.location\.pathname === '\/preview'/)
+  assert.match(entry, /import\('\.\/PrivateInterview\.tsx'\)/)
   assert.match(
     entry,
-    /lazy\(\(\) => import\(isPreview \? '\.\/Preview\.tsx' : '\.\/App\.tsx'\)\)/,
+    /return import\(isPreview \? '\.\/Preview\.tsx' : '\.\/App\.tsx'\)/,
   )
   assert.doesNotMatch(entry, /^import\s+.*['"]\.\/App\.tsx['"]/m)
 })

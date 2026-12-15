@@ -1,5 +1,7 @@
 using System.Security.Claims;
 using System.Text;
+using System.Text.Json;
+using System.Net.Http.Json;
 using InterviewKit.Bff;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -231,12 +233,133 @@ public sealed class BffEndpointTests : IClassFixture<BffApplicationFactory>
         Assert.Equal(System.Net.HttpStatusCode.Unauthorized, (await client.GetAsync("/bff/me")).StatusCode);
         Assert.Null(await cookieFactory.Services.GetRequiredService<ITicketStore>().RetrieveAsync(key));
     }
+
+    [Fact]
+    public async Task PrivateInterviewsSupportCreateListResumeAndOwnerIsolation()
+    {
+        factory.Interviews.Reset();
+        using var owner = factory.CreateClient();
+        var token = await GetRequestToken(owner);
+        owner.DefaultRequestHeaders.Add("X-CSRF-TOKEN", token);
+        var createdResponse = await owner.PostAsJsonAsync(
+            "/bff/interviews",
+            new CreateInterviewRequest("Candidate One", "Interviewer One"));
+
+        Assert.Equal(System.Net.HttpStatusCode.Created, createdResponse.StatusCode);
+        var created = await createdResponse.Content.ReadFromJsonAsync<InterviewDetails>();
+        Assert.NotNull(created);
+        Assert.Equal("Candidate One", created.CandidateName);
+        Assert.Equal("v1", created.TemplateVersion);
+        Assert.Equal(22, created.Template.GetProperty("sections")
+            .EnumerateArray().Sum(section => section.GetProperty("items").GetArrayLength()));
+
+        var list = await owner.GetFromJsonAsync<InterviewListItem[]>("/bff/interviews");
+        Assert.NotNull(list);
+        Assert.Contains(list, item => item.Id == created.Id);
+        var resumed = await owner.GetFromJsonAsync<InterviewDetails>(
+            $"/bff/interviews/{created.Id}");
+        Assert.Equal(created.Id, resumed?.Id);
+
+        using var otherOwner = factory.CreateClient();
+        otherOwner.DefaultRequestHeaders.Add("X-Test-Subject", "user-2");
+        Assert.Equal(
+            System.Net.HttpStatusCode.NotFound,
+            (await otherOwner.GetAsync($"/bff/interviews/{created.Id}")).StatusCode);
+        Assert.Empty(await otherOwner.GetFromJsonAsync<InterviewListItem[]>("/bff/interviews") ?? []);
+    }
+
+    [Fact]
+    public async Task PrivateInterviewUpdatesRejectInvalidScoresAndStaleRevisions()
+    {
+        factory.Interviews.Reset();
+        using var client = factory.CreateClient();
+        var token = await GetRequestToken(client);
+        client.DefaultRequestHeaders.Add("X-CSRF-TOKEN", token);
+        var createdResponse = await client.PostAsJsonAsync(
+            "/bff/interviews",
+            new CreateInterviewRequest("Candidate Two", ""));
+        var created = await createdResponse.Content.ReadFromJsonAsync<InterviewDetails>();
+        Assert.NotNull(created);
+
+        var invalid = await client.PutAsJsonAsync(
+            $"/bff/interviews/{created.Id}",
+            new SaveInterviewRequest(
+                created.CandidateName,
+                created.InterviewerName,
+                created.ActiveItemId,
+                created.RemainingSeconds,
+                created.Revision,
+                new Dictionary<string, InterviewAnswer>
+                {
+                    [created.ActiveItemId] = new("bad score", 6),
+                }));
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, invalid.StatusCode);
+
+        var validRequest = new SaveInterviewRequest(
+            created.CandidateName,
+            created.InterviewerName,
+            created.ActiveItemId,
+            created.RemainingSeconds,
+            created.Revision,
+            new Dictionary<string, InterviewAnswer>
+            {
+                [created.ActiveItemId] = new("Evidence remains private.", 4),
+            });
+        Assert.Equal(
+            System.Net.HttpStatusCode.NoContent,
+            (await client.PutAsJsonAsync($"/bff/interviews/{created.Id}", validRequest)).StatusCode);
+        Assert.Equal(
+            System.Net.HttpStatusCode.Conflict,
+            (await client.PutAsJsonAsync($"/bff/interviews/{created.Id}", validRequest)).StatusCode);
+        var saved = await client.GetFromJsonAsync<InterviewDetails>(
+            $"/bff/interviews/{created.Id}");
+        Assert.Equal("Evidence remains private.", saved?.Answers[created.ActiveItemId].Notes);
+        Assert.Equal(4, saved?.Answers[created.ActiveItemId].Score);
+    }
+
+    [Fact]
+    public async Task PrivateInterviewWritesRequireCsrfAndRejectUnknownItems()
+    {
+        factory.Interviews.Reset();
+        using var client = factory.CreateClient();
+        var withoutCsrf = await client.PostAsJsonAsync(
+            "/bff/interviews",
+            new CreateInterviewRequest("Candidate Three", ""));
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, withoutCsrf.StatusCode);
+
+        var token = await GetRequestToken(client);
+        client.DefaultRequestHeaders.Add("X-CSRF-TOKEN", token);
+        var createdResponse = await client.PostAsJsonAsync(
+            "/bff/interviews",
+            new CreateInterviewRequest("Candidate Three", ""));
+        var created = await createdResponse.Content.ReadFromJsonAsync<InterviewDetails>();
+        Assert.NotNull(created);
+        var invalidItem = await client.PutAsJsonAsync(
+            $"/bff/interviews/{created.Id}",
+            new SaveInterviewRequest(
+                created.CandidateName,
+                created.InterviewerName,
+                "unknown-item",
+                created.RemainingSeconds,
+                created.Revision,
+                new Dictionary<string, InterviewAnswer>()));
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, invalidItem.StatusCode);
+    }
+
+    private static async Task<string> GetRequestToken(HttpClient client)
+    {
+        using var response = await client.GetAsync("/bff/csrf");
+        response.EnsureSuccessStatusCode();
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        return document.RootElement.GetProperty("requestToken").GetString()!;
+    }
 }
 
 public sealed class BffApplicationFactory : WebApplicationFactory<Program>
 {
     public MutableAuthorization Authorization { get; } = new();
     public LogoutHandler LogoutHandler { get; } = new();
+    public FakeInterviewRepository Interviews { get; } = new(new InterviewCatalog());
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -246,6 +369,8 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
         {
             services.RemoveAll<IKeycloakAuthorization>();
             services.AddSingleton<IKeycloakAuthorization>(Authorization);
+            services.RemoveAll<IInterviewRepository>();
+            services.AddSingleton<IInterviewRepository>(Interviews);
             services.AddSingleton<IHttpClientFactory>(new LogoutClientFactory(LogoutHandler));
             services.AddSingleton<IStartupFilter, LoopbackTestStartupFilter>();
             services
@@ -300,6 +425,90 @@ public sealed class MutableAuthorization : IKeycloakAuthorization
     }
 }
 
+public sealed class FakeInterviewRepository(InterviewCatalog catalog) : IInterviewRepository
+{
+    private readonly Dictionary<Guid, (string Owner, InterviewDetails Interview)> records = [];
+
+    public void Reset() => records.Clear();
+
+    public Task<IReadOnlyList<InterviewListItem>> ListAsync(
+        string ownerId,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<InterviewListItem> result = records.Values
+            .Where(record => record.Owner == ownerId)
+            .Select(record => new InterviewListItem(
+                record.Interview.Id,
+                record.Interview.CandidateName,
+                record.Interview.InterviewerName,
+                record.Interview.StartedAt,
+                record.Interview.TemplateVersion,
+                record.Interview.Revision))
+            .ToArray();
+        return Task.FromResult(result);
+    }
+
+    public Task<InterviewDetails?> GetAsync(
+        Guid id,
+        string ownerId,
+        CancellationToken cancellationToken)
+    {
+        var result = records.TryGetValue(id, out var record) && record.Owner == ownerId
+            ? record.Interview
+            : null;
+        return Task.FromResult(result);
+    }
+
+    public Task<InterviewDetails> CreateAsync(
+        string ownerId,
+        string candidateName,
+        string interviewerName,
+        CancellationToken cancellationToken)
+    {
+        var interview = new InterviewDetails(
+            Guid.NewGuid(),
+            candidateName,
+            interviewerName,
+            DateTimeOffset.UtcNow,
+            catalog.Version,
+            catalog.FirstItemId,
+            3600,
+            1,
+            new Dictionary<string, InterviewAnswer>(),
+            catalog.Snapshot);
+        records.Add(interview.Id, (ownerId, interview));
+        return Task.FromResult(interview);
+    }
+
+    public Task<InterviewUpdateResult> UpdateAsync(
+        Guid id,
+        string ownerId,
+        SaveInterviewRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!records.TryGetValue(id, out var record) || record.Owner != ownerId)
+        {
+            return Task.FromResult(InterviewUpdateResult.NotFound);
+        }
+
+        if (record.Interview.Revision != request.ExpectedRevision)
+        {
+            return Task.FromResult(InterviewUpdateResult.Conflict);
+        }
+
+        records[id] = (ownerId, record.Interview with
+        {
+            CandidateName = request.CandidateName!,
+            InterviewerName = request.InterviewerName!,
+            ActiveItemId = request.ActiveItemId!,
+            RemainingSeconds = request.RemainingSeconds,
+            Revision = record.Interview.Revision + 1,
+            Answers = request.Answers!,
+        });
+        return Task.FromResult(InterviewUpdateResult.Updated);
+    }
+}
+
 public sealed class TestAuthenticationHandler(
     Microsoft.Extensions.Options.IOptionsMonitor<AuthenticationSchemeOptions> options,
     Microsoft.Extensions.Logging.ILoggerFactory logger,
@@ -310,8 +519,9 @@ public sealed class TestAuthenticationHandler(
 
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
     {
+        var subject = Request.Headers["X-Test-Subject"].FirstOrDefault() ?? "user-1";
         var identity = new ClaimsIdentity(
-            [new Claim("sub", "user-1"), new Claim("name", "Local User")],
+            [new Claim("sub", subject), new Claim("name", "Local User")],
             SchemeName,
             "name",
             ClaimTypes.Role);

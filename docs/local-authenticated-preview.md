@@ -1,17 +1,18 @@
-# Local authenticated catalog preview
+# Local authenticated private interviews
 
-This is an opt-in, local-only preview of the current question catalog. It uses
-Keycloak for sign-in and PostgreSQL for Keycloak's local database. The BFF and
-Vite run on the host. This preview does not save interview sessions, migrate
-browser data, or provide recovery. Use synthetic data only.
+This is an opt-in, local-only preview for authenticated private interviews. It
+uses Keycloak for sign-in and PostgreSQL for both Keycloak and interview data
+in separate local database services. The BFF and Vite run on the host. Use
+synthetic data only; this preview does not import, delete, or change the
+existing browser interview.
 
 ## Local bootstrap
 
 Requirements: Podman with `podman compose`, .NET 10 SDK, Node.js, and npm.
 
-1. Copy `infra/local/.env.example` to `infra/local/.env`. Set both password
-   values to locally generated, unique values; do not commit `.env`.
-2. Start the local identity provider and its database:
+1. Copy `infra/local/.env.example` to `infra/local/.env`. Set all three
+   password values to locally generated, unique values; do not commit `.env`.
+2. Start the local identity provider, Keycloak database, and interview database:
 
    ```sh
    cd infra/local
@@ -38,12 +39,15 @@ Requirements: Podman with `podman compose`, .NET 10 SDK, Node.js, and npm.
    `interview-kit-user` only to accounts allowed to use the preview. Users
    cannot self-register. Administrators manage credentials and password resets.
 7. Store both generated client secrets in .NET user-secrets (not in source or
-   browser code):
+   browser code). Store the interview database connection string there too:
 
    ```sh
    dotnet user-secrets set "Authentication:ClientSecret" "<BFF client secret>" \
      --project server/InterviewKit.Bff
    dotnet user-secrets set "Keycloak:AdminClientSecret" "<admin API client secret>" \
+     --project server/InterviewKit.Bff
+   dotnet user-secrets set "ConnectionStrings:Interviews" \
+     "Host=127.0.0.1;Port=5433;Database=interviews;Username=interview_kit;Password=<interview database password>" \
      --project server/InterviewKit.Bff
    ```
 
@@ -57,9 +61,15 @@ Requirements: Podman with `podman compose`, .NET 10 SDK, Node.js, and npm.
    ```
 
    In a second terminal, run `npm run dev`. Open
-   `http://127.0.0.1:5173/preview`. Vite proxies `/bff` requests to the BFF.
-   The built app is also served by the BFF at
-   `http://127.0.0.1:5080/preview`.
+   `http://127.0.0.1:5173/preview`, sign in, and create or resume a private
+   interview. Vite proxies `/bff` requests to the BFF. The built app is also
+   served by the BFF at `http://127.0.0.1:5080/preview`.
+
+The BFF applies checked-in PostgreSQL migrations on the first private interview
+request and seeds the immutable v1 template repeatably. Template catalog
+changes require a new version; never overwrite a stored version. Export a
+reviewed snapshot with `npm run export:interview-template -- v2` for the next
+catalog version, then commit it alongside the prior version.
 
 Run BFF tests with:
 
@@ -89,9 +99,12 @@ revoked users so they can end their BFF and Keycloak sessions. Keycloak's admin
 API client is privileged and its client secret must remain in local
 user-secrets storage.
 
-The local PostgreSQL volume is unencrypted and has no backup or recovery
-configuration. It contains Keycloak data only in this preview; do not enter
-real candidate information. The existing browser interview at `/` retains its
-current local-storage behavior and is not imported, overwritten, or cleared by
-the authenticated `/preview` path. Persistence, recovery, and legacy import
-remain out of scope until their follow-up work is complete.
+Both local PostgreSQL volumes are unencrypted and have no backup or recovery
+configuration. Do not enter real candidate information. Interview records and
+notes are stored server-side and scoped to the authenticated Keycloak subject;
+the browser receives only that user's records. Writes use revision checks,
+return conflicts rather than overwriting stale edits, and preserve the active
+page's unsaved values when a save fails. There is no finish, lock, delete, or
+legacy import flow. The existing browser interview at `/` retains its current
+localStorage behavior and is not imported, overwritten, or cleared by
+`/preview`.
