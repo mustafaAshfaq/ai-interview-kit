@@ -131,11 +131,9 @@ public sealed class KeycloakAuthorization(
     private sealed record Role(string? Name);
 }
 
-public sealed class CurrentUserAuthorizationMiddleware(
-    RequestDelegate next,
-    IKeycloakAuthorization keycloak)
+public sealed class CurrentUserAuthorizationMiddleware(RequestDelegate next)
 {
-    public async Task InvokeAsync(HttpContext context)
+    public async Task InvokeAsync(HttpContext context, IKeycloakAuthorization keycloak)
     {
         var requiresAuthorization = context.GetEndpoint()?.Metadata
             .GetOrderedMetadata<IAuthorizeData>()
